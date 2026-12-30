@@ -4,6 +4,6 @@ dev-dist
 .env
 .env.local
 .env.*.local
-data/
+/data/
 *.log
 .DS_Store
