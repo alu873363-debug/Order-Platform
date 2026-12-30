@@ -7,7 +7,7 @@
     "predev": "[ -d node_modules/.bin ] || bun install || npm install",
     "dev": "tsx server.ts",
     "prebuild": "[ -d node_modules/.bin ] || bun install || npm install",
-    "build": "tsc --noEmit && vite build",
+    "build": "tsc --noEmit && vite build && node -e \"require('fs').rmSync('dist/_redirects',{force:true})\"",
     "start": "node server.ts",
     "preview": "vite preview",
     "prelint": "[ -d node_modules/.bin ] || bun install || npm install",
