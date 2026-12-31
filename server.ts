@@ -1,4 +1,5 @@
-import express, { type Request, type Response } from 'express';
+import express, { type Request, type Response, type NextFunction } from 'express';
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import zlib from 'node:zlib';
@@ -22,6 +23,112 @@ const DATA_DIR = path.resolve(process.cwd(), 'data');
 const DB_FILE = path.join(DATA_DIR, 'distribution-db.json');
 
 const round2 = (n: number) => Math.round((Number(n) || 0) * 100) / 100;
+const SESSION_COOKIE_NAME = 'almas_local_sid';
+const SESSION_TTL_MS = 12 * 60 * 60 * 1000;
+const LOGIN_WINDOW_MS = 5 * 60 * 1000;
+const LOGIN_MAX_ATTEMPTS = 10;
+
+interface ServerSession {
+  user: SessionUser;
+  expiresAt: number;
+}
+
+const serverSessions = new Map<string, ServerSession>();
+const loginAttemptsByIp = new Map<string, { count: number; resetAt: number }>();
+
+function hashSecret(plain: string): string {
+  const salt = crypto.randomBytes(16).toString('hex');
+  const derived = crypto.scryptSync(plain, salt, 64).toString('hex');
+  return `scrypt$${salt}$${derived}`;
+}
+
+function verifySecret(plain: string, stored: string): boolean {
+  const candidate = String(plain || '');
+  const saved = String(stored || '');
+  if (!candidate || !saved) return false;
+  if (saved.startsWith('scrypt$')) {
+    const parts = saved.split('$');
+    if (parts.length !== 3) return false;
+    const [, salt, hexHash] = parts;
+    const expected = Buffer.from(hexHash, 'hex');
+    const actual = crypto.scryptSync(candidate, salt, 64);
+    return expected.length === actual.length && crypto.timingSafeEqual(expected, actual);
+  }
+  const a = Buffer.from(candidate, 'utf8');
+  const b = Buffer.from(saved, 'utf8');
+  return a.length === b.length && crypto.timingSafeEqual(a, b);
+}
+
+function parseCookies(req: Request): Record<string, string> {
+  const header = String(req.headers.cookie || '');
+  const out: Record<string, string> = {};
+  for (const part of header.split(';')) {
+    const idx = part.indexOf('=');
+    if (idx <= 0) continue;
+    const key = part.slice(0, idx).trim();
+    const val = part.slice(idx + 1).trim();
+    if (key) out[key] = decodeURIComponent(val);
+  }
+  return out;
+}
+
+function getSessionFromReq(req: Request): SessionUser | null {
+  const sid = parseCookies(req)[SESSION_COOKIE_NAME];
+  if (!sid) return null;
+  const entry = serverSessions.get(sid);
+  if (!entry || entry.expiresAt < Date.now()) {
+    serverSessions.delete(sid);
+    return null;
+  }
+  return entry.user;
+}
+
+function isLoginRateLimited(ip: string): boolean {
+  const now = Date.now();
+  const entry = loginAttemptsByIp.get(ip);
+  if (!entry || entry.resetAt <= now) {
+    return false;
+  }
+  return entry.count >= LOGIN_MAX_ATTEMPTS;
+}
+
+function recordLoginFailure(ip: string) {
+  const now = Date.now();
+  const entry = loginAttemptsByIp.get(ip);
+  if (!entry || entry.resetAt <= now) {
+    loginAttemptsByIp.set(ip, { count: 1, resetAt: now + LOGIN_WINDOW_MS });
+  } else {
+    entry.count += 1;
+  }
+}
+
+function clearLoginFailures(ip: string) {
+  loginAttemptsByIp.delete(ip);
+}
+
+function requireAuth(req: Request, res: Response, next: NextFunction) {
+  const session = getSessionFromReq(req);
+  if (!session) {
+    res.status(401).json({ success: false, message: 'Sign in required.' });
+    return;
+  }
+  (req as Request & { sessionUser?: SessionUser }).sessionUser = session;
+  next();
+}
+
+function requireAdmin(req: Request, res: Response, next: NextFunction) {
+  const session = getSessionFromReq(req);
+  if (!session) {
+    res.status(401).json({ success: false, message: 'Sign in required.' });
+    return;
+  }
+  if (session.role !== 'admin') {
+    res.status(403).json({ success: false, message: 'Administrator access required.' });
+    return;
+  }
+  (req as Request & { sessionUser?: SessionUser }).sessionUser = session;
+  next();
+}
 
 function formatTimestamp(date = new Date()): string {
   const pad = (n: number) => String(n).padStart(2, '0');
@@ -109,10 +216,12 @@ function buildScopedDb(db: DistributionDatabase, role?: string, userId?: string,
   const totalOrderCount = db.orders.length;
   const totalTxCount = db.stockTransactions.length;
 
-  if (role === 'public') {
+  if (role === 'public' || role === 'login') {
     return {
       products: [],
-      salespersons: db.salespersons.map((s) => ({ ...s, pin: '' })),
+      salespersons: db.salespersons
+        .filter((s) => s.status === 'Active')
+        .map((s) => ({ id: s.id, name: s.name, pin: '', status: s.status })),
       shops: [],
       orders: [],
       stockTransactions: [],
@@ -124,26 +233,13 @@ function buildScopedDb(db: DistributionDatabase, role?: string, userId?: string,
     };
   }
 
-  if (role === 'login') {
-    return {
-      products: [],
-      salespersons: db.salespersons,
-      shops: [],
-      orders: [],
-      stockTransactions: [],
-      settings: db.settings,
-      revision: db.revision,
-      lastUpdated: db.lastUpdated,
-      totalOrderCount: 0,
-      totalTxCount: 0,
-    };
-  }
-
   if (role === 'salesperson') {
     const cleanId = String(userId || '');
     return {
-      products: db.products,
-      salespersons: db.salespersons.map((s) => ({ ...s, pin: '' })),
+      products: db.products.filter((p) => p.status === 'Active'),
+      salespersons: db.salespersons
+        .filter((s) => s.id === cleanId)
+        .map((s) => ({ ...s, pin: '' })),
       shops: db.shops,
       orders: db.orders.filter((o) => o.salespersonId === cleanId).slice(0, MAX_DEFAULT_ORDERS_SP),
       stockTransactions: [],
@@ -157,6 +253,8 @@ function buildScopedDb(db: DistributionDatabase, role?: string, userId?: string,
 
   return {
     ...db,
+    salespersons: db.salespersons.map((s) => ({ ...s, pin: '' })),
+    settings: { ...db.settings, adminPin: '' },
     stockTransactions: fullTx ? db.stockTransactions : db.stockTransactions.slice(0, MAX_DEFAULT_TX_ADMIN),
     totalOrderCount,
     totalTxCount,
@@ -237,7 +335,14 @@ async function startServer() {
   ensureDbFile();
   const app = express();
   app.disable('x-powered-by');
-  app.use(express.json({ limit: '5mb' }));
+  app.use((_req, res, next) => {
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.setHeader('X-Frame-Options', 'SAMEORIGIN');
+    res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
+    res.setHeader('Permissions-Policy', 'camera=(), microphone=(), geolocation=(), payment=()');
+    next();
+  });
+  app.use(express.json({ limit: '2mb' }));
 
   // SSE Live Sync Stream
   app.get('/api/stream', (req, res) => {
@@ -309,58 +414,91 @@ async function startServer() {
 
   app.get('/api/db', (req, res) => {
     const db = ensureDbFile();
-    const role = typeof req.query.role === 'string' ? req.query.role : undefined;
-    const userId = typeof req.query.userId === 'string' ? req.query.userId : undefined;
+    const session = getSessionFromReq(req);
     const fullTx = req.query.fullTx === '1';
-    const cacheKey = role === 'salesperson'
-      ? `sp:${userId || ''}`
-      : role === 'public'
-        ? 'pub'
-        : role === 'login'
-          ? 'login'
-          : fullTx
-            ? 'admin:full'
-            : 'admin';
-    sendCachedJson(req, res, cacheKey, db, () => buildScopedDb(db, role, userId, fullTx));
+
+    if (!session) {
+      sendCachedJson(req, res, 'login', db, () => buildScopedDb(db, 'login'));
+      return;
+    }
+
+    if (session.role === 'salesperson') {
+      sendCachedJson(req, res, `sp:${session.id}`, db, () =>
+        buildScopedDb(db, 'salesperson', session.id)
+      );
+      return;
+    }
+
+    const cacheKey = fullTx ? 'admin:full' : 'admin';
+    sendCachedJson(req, res, cacheKey, db, () => buildScopedDb(db, 'admin', session.id, fullTx));
   });
 
   app.post('/api/login', (req, res) => {
+    const ip = String(req.ip || req.socket.remoteAddress || 'local');
+    if (isLoginRateLimited(ip)) {
+      return res.status(429).json({
+        success: false,
+        message: 'Too many failed attempts. Please wait 5 minutes and try again.',
+      });
+    }
+
     const { role, identifier, pin } = req.body || {};
     const db = ensureDbFile();
     const cleanPin = String(pin || '').trim();
+    if (!cleanPin || cleanPin.length > 128) {
+      recordLoginFailure(ip);
+      return res.status(400).json({ success: false, message: 'Invalid sign-in details.' });
+    }
+
+    let user: SessionUser | null = null;
 
     if (role === 'admin') {
-      if (cleanPin !== db.settings.adminPin) {
-        return res.json({ success: false, message: 'Invalid Admin PIN.' });
+      const configuredPin = process.env.LOCAL_ADMIN_PIN || db.settings.adminPin;
+      if (configuredPin && verifySecret(cleanPin, configuredPin)) {
+        user = { role: 'admin', id: 'ADMIN', name: 'Administrator' };
       }
-      return res.json({
-        success: true,
-        user: { role: 'admin', id: 'ADMIN', name: 'Administrator' },
+    } else {
+      const sp = db.salespersons.find(
+        (s) => s.id === String(identifier || '') && s.status === 'Active'
+      );
+      if (sp && sp.pin && verifySecret(cleanPin, sp.pin)) {
+        user = { role: 'salesperson', id: sp.id, name: sp.name };
+      }
+    }
+
+    if (!user) {
+      recordLoginFailure(ip);
+      return res.status(401).json({
+        success: false,
+        message: 'Invalid sign-in details or disabled account.',
       });
     }
 
-    const sp = db.salespersons.find(
-      (s) => s.id === String(identifier || '') && s.pin === cleanPin && s.status === 'Active'
+    clearLoginFailures(ip);
+    const sid = crypto.randomBytes(32).toString('hex');
+    serverSessions.set(sid, { user, expiresAt: Date.now() + SESSION_TTL_MS });
+    res.setHeader(
+      'Set-Cookie',
+      `${SESSION_COOKIE_NAME}=${sid}; HttpOnly; SameSite=Lax; Path=/; Max-Age=${Math.floor(SESSION_TTL_MS / 1000)}`
     );
-    if (!sp) {
-      return res.json({
-        success: false,
-        message: 'Invalid PIN or disabled salesperson access.',
-      });
-    }
-    return res.json({
-      success: true,
-      user: { role: 'salesperson', id: sp.id, name: sp.name },
-    });
+    return res.json({ success: true, user });
   });
 
-  app.post('/api/orders', async (req, res) => {
-    const { user, shopName, cartItems, notes } = req.body as {
-      user: SessionUser;
+  app.post('/api/logout', (req, res) => {
+    const sid = parseCookies(req)[SESSION_COOKIE_NAME];
+    if (sid) serverSessions.delete(sid);
+    res.setHeader('Set-Cookie', `${SESSION_COOKIE_NAME}=; HttpOnly; SameSite=Lax; Path=/; Max-Age=0`);
+    res.json({ success: true });
+  });
+
+  app.post('/api/orders', requireAuth, async (req, res) => {
+    const sessionUser = (req as Request & { sessionUser?: SessionUser }).sessionUser!;
+    const { shopName, cartItems, notes } = req.body as {
       shopName: string;
       cartItems: CartItem[];
       notes: string;
     };
+    const user = sessionUser;
 
     const outcome = await withLock(() => {
       const latestDb = ensureDbFile();
@@ -518,7 +656,7 @@ async function startServer() {
     res.json({ result: outcome.result, db: scopedDb });
   });
 
-  app.post('/api/orders/:orderId/edit', async (req, res) => {
+  app.post('/api/orders/:orderId/edit', requireAdmin, async (req, res) => {
     const { orderId } = req.params;
     const { shopName, notes, editedItems } = req.body as {
       shopName: string;
@@ -658,7 +796,7 @@ async function startServer() {
     res.json(outcome);
   });
 
-  app.post('/api/orders/:orderId/cancel', async (req, res) => {
+  app.post('/api/orders/:orderId/cancel', requireAdmin, async (req, res) => {
     const { orderId } = req.params;
     const { reason } = req.body as { reason: string };
 
@@ -712,7 +850,7 @@ async function startServer() {
     res.json(outcome);
   });
 
-  app.post('/api/products', async (req, res) => {
+  app.post('/api/products', requireAdmin, async (req, res) => {
     const payload = req.body as Omit<Product, 'id'> & { id?: string };
     const outcome = await withLock(() => {
       const db = ensureDbFile();
@@ -796,7 +934,7 @@ async function startServer() {
     res.json(outcome);
   });
 
-  app.post('/api/products/:productId/adjust', async (req, res) => {
+  app.post('/api/products/:productId/adjust', requireAdmin, async (req, res) => {
     const { productId } = req.params;
     const { deltaQty, note } = req.body as { deltaQty: number; note: string };
 
@@ -837,7 +975,7 @@ async function startServer() {
     res.json(outcome);
   });
 
-  app.delete('/api/products/:productId', async (req, res) => {
+  app.delete('/api/products/:productId', requireAdmin, async (req, res) => {
     const { productId } = req.params;
     const db = await withLock(() => {
       const current = ensureDbFile();
@@ -846,10 +984,10 @@ async function startServer() {
         products: current.products.filter((p) => p.id !== productId),
       });
     });
-    res.json({ success: true, db });
+    res.json({ success: true, db: buildScopedDb(db, 'admin') });
   });
 
-  app.post('/api/products/import', async (req, res) => {
+  app.post('/api/products/import', requireAdmin, async (req, res) => {
     const { rows, mode } = req.body as {
       rows: {
         id?: string;
@@ -978,14 +1116,17 @@ async function startServer() {
     res.json(outcome);
   });
 
-  app.post('/api/salespersons', async (req, res) => {
+  app.post('/api/salespersons', requireAdmin, async (req, res) => {
     const payload = req.body as Omit<Salesperson, 'id'> & { id?: string };
     const outcome = await withLock(() => {
       const db = ensureDbFile();
-      const name = String(payload.name || '').trim();
-      const pin = String(payload.pin || '').trim();
-      if (!name || !pin) {
-        return { success: false, message: 'Salesperson name and PIN are required.', db };
+      const name = String(payload.name || '').trim().slice(0, 80);
+      const rawPin = String(payload.pin || '').trim();
+      if (!name) {
+        return { success: false, message: 'Salesperson name is required.', db };
+      }
+      if ((!payload.id && rawPin.length < 6) || (rawPin && (rawPin.length < 6 || rawPin.length > 128))) {
+        return { success: false, message: 'PIN / password must be 6-128 characters.', db };
       }
 
       if (payload.id) {
@@ -993,11 +1134,16 @@ async function startServer() {
           ...db,
           salespersons: db.salespersons.map((s) =>
             s.id === payload.id
-              ? { ...s, name, pin, status: payload.status || 'Active' }
+              ? {
+                  ...s,
+                  name,
+                  pin: rawPin ? hashSecret(rawPin) : s.pin,
+                  status: payload.status === 'Inactive' ? 'Inactive' : 'Active',
+                }
               : s
           ),
         });
-        return { success: true, db: committed };
+        return { success: true, db: buildScopedDb(committed, 'admin') };
       }
 
       const maxNum = db.salespersons.reduce((max, s) => {
@@ -1009,16 +1155,21 @@ async function startServer() {
         ...db,
         salespersons: [
           ...db.salespersons,
-          { id: newId, name, pin, status: payload.status || 'Active' },
+          {
+            id: newId,
+            name,
+            pin: hashSecret(rawPin),
+            status: payload.status === 'Inactive' ? 'Inactive' : 'Active',
+          },
         ],
       });
-      return { success: true, db: committed };
+      return { success: true, db: buildScopedDb(committed, 'admin') };
     });
 
     res.json(outcome);
   });
 
-  app.delete('/api/salespersons/:id', async (req, res) => {
+  app.delete('/api/salespersons/:id', requireAdmin, async (req, res) => {
     const { id } = req.params;
     const db = await withLock(() => {
       const current = ensureDbFile();
@@ -1027,17 +1178,18 @@ async function startServer() {
         salespersons: current.salespersons.filter((s) => s.id !== id),
       });
     });
-    res.json({ success: true, db });
+    res.json({ success: true, db: buildScopedDb(db, 'admin') });
   });
 
-  app.post('/api/shops', async (req, res) => {
-    const { actorName, id, name, area, phone } = req.body as {
-      actorName: string;
+  app.post('/api/shops', requireAuth, async (req, res) => {
+    const sessionUser = (req as Request & { sessionUser?: SessionUser }).sessionUser!;
+    const { id, name, area, phone } = req.body as {
       id?: string;
       name: string;
       area?: string;
       phone?: string;
     };
+    const actorName = sessionUser.name;
 
     const outcome = await withLock(() => {
       const db = ensureDbFile();
@@ -1097,7 +1249,7 @@ async function startServer() {
     res.json(outcome);
   });
 
-  app.delete('/api/shops/:id', async (req, res) => {
+  app.delete('/api/shops/:id', requireAdmin, async (req, res) => {
     const { id } = req.params;
     const db = await withLock(() => {
       const current = ensureDbFile();
@@ -1106,24 +1258,43 @@ async function startServer() {
         shops: current.shops.filter((s) => s.id !== id),
       });
     });
-    res.json({ success: true, db });
+    res.json({ success: true, db: buildScopedDb(db, 'admin') });
   });
 
-  app.post('/api/settings', async (req, res) => {
+  app.post('/api/settings', requireAdmin, async (req, res) => {
     const patch = req.body as Partial<AppSettings>;
     const db = await withLock(() => {
       const current = ensureDbFile();
+      const safeSettings: AppSettings = {
+        ...current.settings,
+        companyName:
+          patch.companyName !== undefined
+            ? String(patch.companyName).trim().slice(0, 80) || 'ALMAS'
+            : current.settings.companyName,
+        currency:
+          patch.currency !== undefined
+            ? (String(patch.currency).trim().replace(/[^a-zA-Z]/g, '').slice(0, 6) || 'AED').toUpperCase()
+            : current.settings.currency,
+        lowStockThreshold:
+          patch.lowStockThreshold !== undefined && Number.isFinite(Number(patch.lowStockThreshold))
+            ? Math.min(100000, Math.max(1, Math.floor(Number(patch.lowStockThreshold))))
+            : current.settings.lowStockThreshold,
+        adminPin:
+          patch.adminPin && String(patch.adminPin).trim().length >= 6
+            ? hashSecret(String(patch.adminPin).trim().slice(0, 128))
+            : current.settings.adminPin,
+      };
       return saveDb({
         ...current,
-        settings: { ...current.settings, ...patch },
+        settings: safeSettings,
       });
     });
-    res.json({ success: true, db });
+    res.json({ success: true, db: buildScopedDb(db, 'admin') });
   });
 
-  app.post('/api/reset', async (_req, res) => {
+  app.post('/api/reset', requireAdmin, async (_req, res) => {
     const db = await withLock(() => saveDb(createInitialDatabase()));
-    res.json({ success: true, db });
+    res.json({ success: true, db: buildScopedDb(db, 'admin') });
   });
 
   if (process.env.NODE_ENV !== 'production') {

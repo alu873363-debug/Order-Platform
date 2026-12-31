@@ -99,9 +99,53 @@ function fmtDate(iso?: string | null): string {
 
 function requireClient() {
   if (!supabase) {
-    throw new Error('Supabase is not configured. Add VITE_SUPABASE_URL and VITE_SUPABASE_ANON_KEY.');
+    throw new Error('Service is temporarily unavailable.');
   }
   return supabase;
+}
+
+const SAFE_ERROR_PATTERNS = [
+  /insufficient stock/i,
+  /out of stock/i,
+  /is required/i,
+  /not found/i,
+  /already saved/i,
+  /already cancelled/i,
+  /cannot be (negative|zero)/i,
+  /cannot edit/i,
+  /is inactive/i,
+  /access (required|disabled)/i,
+  /add at least one/i,
+  /must contain at least one/i,
+  /only admin can/i,
+  /no product rows/i,
+  /replace import requires/i,
+  /invalid/i,
+  /too long/i,
+  /limit exceeded/i,
+];
+
+function toSafeErrorMessage(err: unknown, fallback: string): string {
+  const raw =
+    typeof err === 'string'
+      ? err
+      : err && typeof err === 'object' && 'message' in err
+        ? String((err as { message?: unknown }).message || '')
+        : '';
+  const cleaned = raw.trim();
+  if (!cleaned) return fallback;
+  // Never pass internal Postgres/PostgREST/stack messages to the browser
+  if (
+    /relation|column|constraint|syntax|schema|pg_|pgrst|jwt|token|policy|permission denied|violates|duplicate key|foreign key|stack|fetch failed/i.test(
+      cleaned
+    )
+  ) {
+    return fallback;
+  }
+  if (SAFE_ERROR_PATTERNS.some((re) => re.test(cleaned)) && cleaned.length <= 220) {
+    return cleaned;
+  }
+  return fallback;
 }
 
 function mapProduct(r: ProductRow): Product {
@@ -526,7 +570,11 @@ export async function sbSubmitOrder(
   const db = await sbFetchDatabase(user);
   if (error) {
     return {
-      result: { success: false, code: 'VALIDATION_ERROR', message: error.message },
+      result: {
+        success: false,
+        code: 'VALIDATION_ERROR',
+        message: toSafeErrorMessage(error, 'Could not submit order. Please try again.'),
+      },
       db,
     };
   }
@@ -551,9 +599,13 @@ export async function sbSaveProduct(
     p_status: payload.status,
   });
   const db = await sbFetchDatabase({ role: 'admin', id: 'ADMIN', name: 'Administrator' });
-  if (error) return { success: false, message: error.message, db };
+  if (error) return { success: false, message: toSafeErrorMessage(error, 'Could not save product.'), db };
   const res = data as { success: boolean; message?: string };
-  return { success: res.success, message: res.message, db };
+  return {
+    success: res.success,
+    message: res.success ? undefined : toSafeErrorMessage(res.message, 'Could not save product.'),
+    db,
+  };
 }
 
 export async function sbAdjustStock(
@@ -568,9 +620,13 @@ export async function sbAdjustStock(
     p_note: note,
   });
   const db = await sbFetchDatabase({ role: 'admin', id: 'ADMIN', name: 'Administrator' });
-  if (error) return { success: false, message: error.message, db };
+  if (error) return { success: false, message: toSafeErrorMessage(error, 'Could not update stock.'), db };
   const res = data as { success: boolean; message?: string };
-  return { success: res.success, message: res.message, db };
+  return {
+    success: res.success,
+    message: res.success ? undefined : toSafeErrorMessage(res.message, 'Could not update stock.'),
+    db,
+  };
 }
 
 export async function sbDeleteProduct(productId: string): Promise<DistributionDatabase> {
@@ -589,9 +645,9 @@ export async function sbImportProducts(
     p_mode: mode,
   });
   const db = await sbFetchDatabase({ role: 'admin', id: 'ADMIN', name: 'Administrator' });
-  if (error) throw new Error(error.message);
+  if (error) throw new Error(toSafeErrorMessage(error, 'Could not import products.'));
   const res = data as { success: boolean; importedCount?: number; message?: string };
-  if (!res.success) throw new Error(res.message || 'Import failed.');
+  if (!res.success) throw new Error(toSafeErrorMessage(res.message, 'Import failed.'));
   return { importedCount: res.importedCount || 0, db };
 }
 
@@ -626,7 +682,11 @@ export async function sbSaveSalesperson(
     }
     const res = data as { success?: boolean; message?: string } | null;
     if (!res?.success) {
-      return { success: false, message: res?.message || 'Could not save salesperson.', db };
+      return {
+        success: false,
+        message: toSafeErrorMessage(res?.message, 'Could not save salesperson.'),
+        db,
+      };
     }
     return { success: true, db };
   }
@@ -635,13 +695,19 @@ export async function sbSaveSalesperson(
   const { error } = await client
     .from('profiles')
     .update({
-      name: payload.name.trim(),
+      name: payload.name.trim().slice(0, 80),
       status: payload.status,
     })
     .eq('code', payload.id);
 
   const db = await sbFetchDatabase(adminScope);
-  if (error) return { success: false, message: error.message, db };
+  if (error) {
+    return {
+      success: false,
+      message: toSafeErrorMessage(error, 'Could not update salesperson.'),
+      db,
+    };
+  }
   return { success: true, db };
 }
 
@@ -666,9 +732,13 @@ export async function sbEditOrder(
     p_items: editedItems,
   });
   const db = await sbFetchDatabase({ role: 'admin', id: 'ADMIN', name: 'Administrator' });
-  if (error) return { success: false, message: error.message, db };
+  if (error) return { success: false, message: toSafeErrorMessage(error, 'Could not update order.'), db };
   const res = data as { success: boolean; message?: string };
-  return { success: res.success, message: res.message, db };
+  return {
+    success: res.success,
+    message: res.success ? undefined : toSafeErrorMessage(res.message, 'Could not update order.'),
+    db,
+  };
 }
 
 export async function sbCancelOrder(
@@ -681,9 +751,13 @@ export async function sbCancelOrder(
     p_reason: reason,
   });
   const db = await sbFetchDatabase({ role: 'admin', id: 'ADMIN', name: 'Administrator' });
-  if (error) return { success: false, message: error.message, db };
+  if (error) return { success: false, message: toSafeErrorMessage(error, 'Could not cancel order.'), db };
   const res = data as { success: boolean; message?: string };
-  return { success: res.success, message: res.message, db };
+  return {
+    success: res.success,
+    message: res.success ? undefined : toSafeErrorMessage(res.message, 'Could not cancel order.'),
+    db,
+  };
 }
 
 export async function sbUpdateSettings(
@@ -691,10 +765,16 @@ export async function sbUpdateSettings(
 ): Promise<DistributionDatabase> {
   const client = requireClient();
   const updateBody: Record<string, unknown> = {};
-  if (patch.companyName !== undefined) updateBody.company_name = patch.companyName.trim() || 'ALMAS';
-  if (patch.currency !== undefined) updateBody.currency = (patch.currency.trim() || 'AED').toUpperCase();
+  if (patch.companyName !== undefined) {
+    updateBody.company_name = patch.companyName.trim().slice(0, 80) || 'ALMAS';
+  }
+  if (patch.currency !== undefined) {
+    updateBody.currency = (patch.currency.trim().replace(/[^a-zA-Z]/g, '').slice(0, 6) || 'AED').toUpperCase();
+  }
   if (patch.lowStockThreshold !== undefined) {
-    updateBody.low_stock_threshold = Math.max(1, Number(patch.lowStockThreshold) || 15);
+    const parsed = Number(patch.lowStockThreshold);
+    updateBody.low_stock_threshold =
+      Number.isFinite(parsed) && parsed >= 1 ? Math.min(100000, Math.floor(parsed)) : 15;
   }
   if (Object.keys(updateBody).length > 0) {
     await client.from('app_settings').update(updateBody).eq('id', 1);
@@ -714,10 +794,14 @@ export async function sbSaveShop(
     p_phone: payload.phone || '',
   });
   const db = await sbFetchDatabase(user);
-  if (error) return { success: false, message: error.message, db };
+  if (error) return { success: false, message: toSafeErrorMessage(error, 'Could not save shop.'), db };
   const res = data as { success: boolean; message?: string; shop?: Shop };
   if (res.shop?.createdAt) res.shop.createdAt = fmtDate(res.shop.createdAt);
-  return { ...res, db };
+  return {
+    ...res,
+    message: res.success ? undefined : toSafeErrorMessage(res.message, 'Could not save shop.'),
+    db,
+  };
 }
 
 export async function sbDeleteShop(shopId: string): Promise<DistributionDatabase> {

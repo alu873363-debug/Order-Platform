@@ -39,12 +39,12 @@ Follow these simple steps once to create your free database. Your existing Googl
 Because salespersons sign in with a **picker + PIN** instead of checking email links:
 1. Go to **Authentication → Providers → Email**.
 2. Turn **Confirm email** **OFF** and click **Save**.
-3. *(Optional)* If you want 4-digit PINs instead of 6-digit PINs, set **Minimum password length** to `4` under **Authentication → Sign In / Providers** — otherwise use 6-digit PINs (recommended for stronger security, e.g. `111111`, `222222`, `333333`).
+3. Keep **Minimum password length** at `6` or higher (recommended for stronger security; set up unique PINs/passwords per user).
 4. Go to **Authentication → Users → Add user → Create new user**. Create these 4 accounts (turn **Auto Confirm User** ON for each):
-   - **Admin:** email `admin@almas.app` · password *(choose your strong admin password)*
-   - **Salesperson A:** email `sp-01@almas.app` · password `111111`
-   - **Salesperson B:** email `sp-02@almas.app` · password `222222`
-   - **Salesperson C:** email `sp-03@almas.app` · password `333333`
+   - **Admin:** email `admin@almas.app` · password *(choose a unique, strong password — do not commit it to Git)*
+   - **Salesperson A:** email `sp-01@almas.app` · password *(choose a unique 6+ character PIN/password)*
+   - **Salesperson B:** email `sp-02@almas.app` · password *(choose a unique 6+ character PIN/password)*
+   - **Salesperson C:** email `sp-03@almas.app` · password *(choose a unique 6+ character PIN/password)*
 
 5. Now link those 4 logins to their roles in **SQL Editor → New query** (run once):
 

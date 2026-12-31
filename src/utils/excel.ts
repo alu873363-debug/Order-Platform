@@ -1,6 +1,23 @@
 import * as XLSX from 'xlsx';
 import { Order, Product } from '../types';
 
+const MAX_IMPORT_FILE_BYTES = 10 * 1024 * 1024; // 10 MB
+const MAX_IMPORT_ROWS = 5000;
+const ALLOWED_IMPORT_EXT = /\.(xlsx|xls|csv)$/i;
+const FORBIDDEN_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
+
+function safeCell(value: string | number | null | undefined): string | number {
+  if (typeof value === 'number') {
+    return Number.isFinite(value) ? value : 0;
+  }
+  const str = String(value ?? '');
+  // Neutralize spreadsheet formula injection when opened in Excel / Google Sheets
+  if (/^[=+\-@\t\r]/.test(str)) {
+    return `'${str}`;
+  }
+  return str;
+}
+
 /**
  * Exports confirmed orders to a real .xlsx workbook matching the required columns:
  * Order ID | Date and Time | Salesperson Name | Shop Name | Product Name | Quantity | Unit Price | Item Total | Grand Total
@@ -28,15 +45,15 @@ export function exportSelectedOrdersToXlsx(
     if (!order.items || order.items.length === 0) return;
     order.items.forEach((item, idx) => {
       rows.push([
-        order.orderId,
-        order.dateTime,
-        order.salespersonName,
-        order.shopName,
-        item.name,
-        item.qty,
-        item.price,
-        item.itemTotal,
-        idx === 0 ? order.grandTotal : '',
+        safeCell(order.orderId),
+        safeCell(order.dateTime),
+        safeCell(order.salespersonName),
+        safeCell(order.shopName),
+        safeCell(item.name),
+        safeCell(item.qty),
+        safeCell(item.price),
+        safeCell(item.itemTotal),
+        idx === 0 ? safeCell(order.grandTotal) : '',
       ]);
     });
   });
@@ -82,7 +99,15 @@ export function exportProductsTemplateToXlsx(products: Product[]): string {
   const headers = ['ID', 'Category', 'Product Name', 'Unit', 'Unit Price', 'Stock', 'Status'];
   const rows: (string | number)[][] = [
     headers,
-    ...products.map((p) => [p.id, p.category, p.name, p.unit, p.price, p.stock, p.status]),
+    ...products.map((p) => [
+      safeCell(p.id),
+      safeCell(p.category),
+      safeCell(p.name),
+      safeCell(p.unit),
+      safeCell(p.price),
+      safeCell(p.stock),
+      safeCell(p.status),
+    ]),
   ];
 
   const worksheet = XLSX.utils.aoa_to_sheet(rows);
@@ -127,21 +152,36 @@ export function exportGoogleSheetReadyWorkbook(db: {
 
   const productsSheet = XLSX.utils.aoa_to_sheet([
     ['Product ID', 'Category', 'Product Name', 'Unit', 'Unit Price', 'Stock', 'Status'],
-    ...db.products.map((p) => [p.id, p.category, p.name, p.unit, p.price, p.stock, p.status]),
+    ...db.products.map((p) => [
+      safeCell(p.id),
+      safeCell(p.category),
+      safeCell(p.name),
+      safeCell(p.unit),
+      safeCell(p.price),
+      safeCell(p.stock),
+      safeCell(p.status),
+    ]),
   ]);
   productsSheet['!cols'] = [{ wch: 12 }, { wch: 18 }, { wch: 42 }, { wch: 10 }, { wch: 12 }, { wch: 10 }, { wch: 10 }];
   XLSX.utils.book_append_sheet(wb, productsSheet, 'Products');
 
   const spSheet = XLSX.utils.aoa_to_sheet([
-    ['Salesperson ID', 'Name', 'PIN', 'Status'],
-    ...db.salespersons.map((s) => [s.id, s.name, s.pin, s.status]),
+    ['Salesperson ID', 'Name', 'Status'],
+    ...db.salespersons.map((s) => [safeCell(s.id), safeCell(s.name), safeCell(s.status)]),
   ]);
-  spSheet['!cols'] = [{ wch: 16 }, { wch: 24 }, { wch: 12 }, { wch: 12 }];
+  spSheet['!cols'] = [{ wch: 16 }, { wch: 24 }, { wch: 12 }];
   XLSX.utils.book_append_sheet(wb, spSheet, 'Salespersons');
 
   const shopsSheet = XLSX.utils.aoa_to_sheet([
     ['Shop ID', 'Shop Name', 'Area', 'Phone', 'Added By', 'Created At'],
-    ...db.shops.map((sh) => [sh.id, sh.name, sh.area, sh.phone, sh.addedBy, sh.createdAt]),
+    ...db.shops.map((sh) => [
+      safeCell(sh.id),
+      safeCell(sh.name),
+      safeCell(sh.area),
+      safeCell(sh.phone),
+      safeCell(sh.addedBy),
+      safeCell(sh.createdAt),
+    ]),
   ]);
   shopsSheet['!cols'] = [{ wch: 14 }, { wch: 28 }, { wch: 22 }, { wch: 16 }, { wch: 18 }, { wch: 20 }];
   XLSX.utils.book_append_sheet(wb, shopsSheet, 'Shops');
@@ -149,14 +189,14 @@ export function exportGoogleSheetReadyWorkbook(db: {
   const ordersSheet = XLSX.utils.aoa_to_sheet([
     ['Order ID', 'Date & Time', 'Salesperson ID', 'Salesperson Name', 'Shop Name', 'Grand Total', 'Status', 'Notes'],
     ...[...db.orders].reverse().map((o) => [
-      o.orderId,
-      o.dateTime,
-      o.salespersonId,
-      o.salespersonName,
-      o.shopName,
-      o.grandTotal,
-      o.status,
-      o.notes || '',
+      safeCell(o.orderId),
+      safeCell(o.dateTime),
+      safeCell(o.salespersonId),
+      safeCell(o.salespersonName),
+      safeCell(o.shopName),
+      safeCell(o.grandTotal),
+      safeCell(o.status),
+      safeCell(o.notes || ''),
     ]),
   ]);
   ordersSheet['!cols'] = [{ wch: 20 }, { wch: 20 }, { wch: 16 }, { wch: 20 }, { wch: 24 }, { wch: 14 }, { wch: 12 }, { wch: 26 }];
@@ -167,7 +207,15 @@ export function exportGoogleSheetReadyWorkbook(db: {
   ];
   [...db.orders].reverse().forEach((o) => {
     o.items.forEach((it) => {
-      orderItemsRows.push([o.orderId, it.productId, it.name, it.unit, it.qty, it.price, it.itemTotal]);
+      orderItemsRows.push([
+        safeCell(o.orderId),
+        safeCell(it.productId),
+        safeCell(it.name),
+        safeCell(it.unit),
+        safeCell(it.qty),
+        safeCell(it.price),
+        safeCell(it.itemTotal),
+      ]);
     });
   });
   const orderItemsSheet = XLSX.utils.aoa_to_sheet(orderItemsRows);
@@ -177,16 +225,16 @@ export function exportGoogleSheetReadyWorkbook(db: {
   const txSheet = XLSX.utils.aoa_to_sheet([
     ['Tx ID', 'Date & Time', 'Product ID', 'Product Name', 'Type', 'Qty Change', 'Stock After', 'Reference ID', 'Actor', 'Note'],
     ...[...db.stockTransactions].reverse().map((tx) => [
-      tx.txId,
-      tx.dateTime,
-      tx.productId,
-      tx.productName,
-      tx.type,
-      tx.qtyChange,
-      tx.stockAfter,
-      tx.refId,
-      tx.actor,
-      tx.note,
+      safeCell(tx.txId),
+      safeCell(tx.dateTime),
+      safeCell(tx.productId),
+      safeCell(tx.productName),
+      safeCell(tx.type),
+      safeCell(tx.qtyChange),
+      safeCell(tx.stockAfter),
+      safeCell(tx.refId),
+      safeCell(tx.actor),
+      safeCell(tx.note),
     ]),
   ]);
   txSheet['!cols'] = [{ wch: 20 }, { wch: 20 }, { wch: 12 }, { wch: 36 }, { wch: 22 }, { wch: 12 }, { wch: 12 }, { wch: 18 }, { wch: 18 }, { wch: 28 }];
@@ -194,10 +242,9 @@ export function exportGoogleSheetReadyWorkbook(db: {
 
   const settingsSheet = XLSX.utils.aoa_to_sheet([
     ['Key', 'Value'],
-    ['COMPANY_NAME', db.settings.companyName],
-    ['CURRENCY', db.settings.currency],
-    ['ADMIN_PIN', db.settings.adminPin],
-    ['LOW_STOCK_THRESHOLD', db.settings.lowStockThreshold],
+    ['COMPANY_NAME', safeCell(db.settings.companyName)],
+    ['CURRENCY', safeCell(db.settings.currency)],
+    ['LOW_STOCK_THRESHOLD', safeCell(db.settings.lowStockThreshold)],
   ]);
   settingsSheet['!cols'] = [{ wch: 24 }, { wch: 28 }];
   XLSX.utils.book_append_sheet(wb, settingsSheet, 'Settings');
@@ -218,15 +265,28 @@ export interface ParsedProductRow {
 }
 
 export async function parseProductsSpreadsheet(file: File): Promise<ParsedProductRow[]> {
+  if (!ALLOWED_IMPORT_EXT.test(file.name)) {
+    throw new Error('Only .xlsx, .xls, or .csv files are allowed.');
+  }
+  if (file.size <= 0 || file.size > MAX_IMPORT_FILE_BYTES) {
+    throw new Error('Spreadsheet file must be smaller than 10 MB.');
+  }
+
   const buffer = await file.arrayBuffer();
-  const workbook = XLSX.read(buffer, { type: 'array' });
+  const workbook = XLSX.read(buffer, {
+    type: 'array',
+    cellFormula: false,
+    cellHTML: false,
+    cellStyles: false,
+    sheetRows: MAX_IMPORT_ROWS + 1,
+  });
   const firstSheetName = workbook.SheetNames[0];
   if (!firstSheetName) return [];
   const sheet = workbook.Sheets[firstSheetName];
   const rawRows = XLSX.utils.sheet_to_json<Record<string, unknown>>(sheet, { defval: '' });
 
   const pick = (row: Record<string, unknown>, keys: string[]): string => {
-    const entries = Object.entries(row);
+    const entries = Object.entries(row).filter(([col]) => !FORBIDDEN_KEYS.has(col.trim()));
     for (const k of keys) {
       const found = entries.find(([col]) => col.trim().toLowerCase() === k.toLowerCase());
       if (found && String(found[1]).trim() !== '') return String(found[1]).trim();
@@ -235,14 +295,17 @@ export async function parseProductsSpreadsheet(file: File): Promise<ParsedProduc
   };
 
   const results: ParsedProductRow[] = [];
-  for (const row of rawRows) {
-    const name = pick(row, ['Product Name', 'Name', 'Product', 'Item Name', 'Description']);
+  for (const row of rawRows.slice(0, MAX_IMPORT_ROWS)) {
+    if (!row || typeof row !== 'object') continue;
+    const name = pick(row, ['Product Name', 'Name', 'Product', 'Item Name', 'Description']).slice(0, 160);
     if (!name) continue;
-    const id = pick(row, ['ID', 'Product ID', 'SKU', 'Code']);
-    const category = pick(row, ['Category', 'Group', 'Department']) || 'GENERAL';
-    const unit = pick(row, ['Unit', 'UOM', 'Pack']) || 'PCS';
-    const priceRaw = Number(pick(row, ['Unit Price', 'Price', 'Rate', 'Cost'])) || 0;
-    const stockRaw = Number(pick(row, ['Stock', 'Available Stock', 'Qty', 'Quantity'])) || 0;
+    const id = pick(row, ['ID', 'Product ID', 'SKU', 'Code']).slice(0, 40);
+    const category = (pick(row, ['Category', 'Group', 'Department']) || 'GENERAL').slice(0, 60);
+    const unit = (pick(row, ['Unit', 'UOM', 'Pack']) || 'PCS').slice(0, 20);
+    const priceRaw = Number(pick(row, ['Unit Price', 'Price', 'Rate', 'Cost']));
+    const stockRaw = Number(pick(row, ['Stock', 'Available Stock', 'Qty', 'Quantity']));
+    const safePrice = Number.isFinite(priceRaw) ? Math.min(10_000_000, Math.max(0, Math.round(priceRaw * 100) / 100)) : 0;
+    const safeStock = Number.isFinite(stockRaw) ? Math.min(10_000_000, Math.max(0, Math.round(stockRaw * 100) / 100)) : 0;
     const statusRaw = pick(row, ['Status', 'Active']);
     const status: 'Active' | 'Inactive' =
       statusRaw.toLowerCase() === 'inactive' ? 'Inactive' : 'Active';
@@ -252,8 +315,8 @@ export async function parseProductsSpreadsheet(file: File): Promise<ParsedProduc
       category: category.toUpperCase(),
       name,
       unit: unit.toUpperCase(),
-      price: Math.max(0, Math.round(priceRaw * 100) / 100),
-      stock: Math.max(0, Math.round(stockRaw * 100) / 100),
+      price: safePrice,
+      stock: safeStock,
       status,
     });
   }

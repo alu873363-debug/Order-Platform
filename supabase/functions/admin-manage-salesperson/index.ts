@@ -4,25 +4,52 @@
 
 import { createClient } from 'https://esm.sh/@supabase/supabase-js@2';
 
-const corsHeaders = {
-  'Access-Control-Allow-Origin': '*',
-  'Access-Control-Allow-Headers': 'authorization, x-client-info, apikey, content-type',
-  'Access-Control-Allow-Methods': 'POST, OPTIONS',
-};
+const DEFAULT_ALLOWED_ORIGINS = [
+  'https://order-platform.alu873363.workers.dev',
+];
 
-function json(body: Record<string, unknown>, status = 200) {
+const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/;
+const CODE_RE = /^SP-\d{2,6}$/;
+
+function getAllowedOrigins(): string[] {
+  const extra = String(Deno.env.get('ALLOWED_ORIGINS') || '')
+    .split(',')
+    .map((s) => s.trim().replace(/\/+$/, ''))
+    .filter(Boolean);
+  return Array.from(new Set([...DEFAULT_ALLOWED_ORIGINS, ...extra]));
+}
+
+function buildCorsHeaders(req: Request): Record<string, string> {
+  const origin = (req.headers.get('Origin') || '').trim().replace(/\/+$/, '');
+  const allowed = getAllowedOrigins();
+  const matchedOrigin = origin && allowed.includes(origin) ? origin : allowed[0];
+  return {
+    'Access-Control-Allow-Origin': matchedOrigin,
+    'Access-Control-Allow-Headers': 'authorization, x-client-info, apikey, content-type',
+    'Access-Control-Allow-Methods': 'POST, OPTIONS',
+    'Vary': 'Origin',
+  };
+}
+
+function json(req: Request, body: Record<string, unknown>, status = 200) {
   return new Response(JSON.stringify(body), {
     status,
-    headers: { ...corsHeaders, 'Content-Type': 'application/json' },
+    headers: { ...buildCorsHeaders(req), 'Content-Type': 'application/json' },
   });
 }
 
 Deno.serve(async (req) => {
+  const origin = (req.headers.get('Origin') || '').trim().replace(/\/+$/, '');
+  const allowed = getAllowedOrigins();
+  if (origin && !allowed.includes(origin)) {
+    return json(req, { success: false, message: 'Origin not allowed.' }, 403);
+  }
+
   if (req.method === 'OPTIONS') {
-    return new Response('ok', { headers: corsHeaders });
+    return new Response('ok', { headers: buildCorsHeaders(req) });
   }
   if (req.method !== 'POST') {
-    return json({ success: false, message: 'Method not allowed' }, 405);
+    return json(req, { success: false, message: 'Method not allowed.' }, 405);
   }
 
   try {
@@ -31,12 +58,12 @@ Deno.serve(async (req) => {
     const serviceRoleKey = Deno.env.get('SUPABASE_SERVICE_ROLE_KEY') || '';
 
     if (!supabaseUrl || !anonKey || !serviceRoleKey) {
-      return json({ success: false, message: 'Server environment is missing Supabase keys.' }, 500);
+      return json(req, { success: false, message: 'Service is temporarily unavailable.' }, 500);
     }
 
     const authHeader = req.headers.get('Authorization') || '';
     if (!authHeader.startsWith('Bearer ')) {
-      return json({ success: false, message: 'Missing sign-in token.' }, 401);
+      return json(req, { success: false, message: 'Sign in required.' }, 401);
     }
 
     // Verify caller identity using their own JWT (never trust client-sent role claims)
@@ -49,7 +76,7 @@ Deno.serve(async (req) => {
     } = await userClient.auth.getUser();
 
     if (authErr || !caller) {
-      return json({ success: false, message: 'Invalid or expired session.' }, 401);
+      return json(req, { success: false, message: 'Invalid or expired session.' }, 401);
     }
 
     const adminClient = createClient(supabaseUrl, serviceRoleKey, {
@@ -63,10 +90,16 @@ Deno.serve(async (req) => {
       .maybeSingle();
 
     if (!callerProfile || callerProfile.role !== 'admin' || callerProfile.status !== 'Active') {
-      return json({ success: false, message: 'Active Administrator access is required.' }, 403);
+      return json(req, { success: false, message: 'Active Administrator access is required.' }, 403);
     }
 
-    const payload = await req.json();
+    let payload: Record<string, unknown>;
+    try {
+      payload = (await req.json()) as Record<string, unknown>;
+    } catch {
+      return json(req, { success: false, message: 'Invalid request body.' }, 400);
+    }
+
     const action = String(payload?.action || '').trim();
 
     if (action === 'create') {
@@ -75,11 +108,14 @@ Deno.serve(async (req) => {
       const pin = String(payload?.pin || '').trim();
       const status = payload?.status === 'Inactive' ? 'Inactive' : 'Active';
 
-      if (!name || !email || !email.includes('@')) {
-        return json({ success: false, message: 'Valid salesperson name and email are required.' }, 400);
+      if (!name || name.length > 80) {
+        return json(req, { success: false, message: 'Enter a valid name (1-80 characters).' }, 400);
       }
-      if (pin.length < 6) {
-        return json({ success: false, message: 'PIN / password must be at least 6 characters.' }, 400);
+      if (!email || email.length > 160 || !EMAIL_RE.test(email)) {
+        return json(req, { success: false, message: 'Enter a valid email address.' }, 400);
+      }
+      if (pin.length < 6 || pin.length > 128) {
+        return json(req, { success: false, message: 'PIN / password must be 6-128 characters.' }, 400);
       }
 
       const { data: existingProfiles } = await adminClient
@@ -101,7 +137,17 @@ Deno.serve(async (req) => {
       });
 
       if (createErr || !created.user) {
-        return json({ success: false, message: createErr?.message || 'Could not create account.' }, 400);
+        const alreadyExists = /already|registered|exists/i.test(createErr?.message || '');
+        return json(
+          req,
+          {
+            success: false,
+            message: alreadyExists
+              ? 'An account with this email already exists.'
+              : 'Could not create salesperson account.',
+          },
+          400
+        );
       }
 
       const { error: profErr } = await adminClient.from('profiles').insert({
@@ -115,23 +161,26 @@ Deno.serve(async (req) => {
 
       if (profErr) {
         await adminClient.auth.admin.deleteUser(created.user.id);
-        return json({ success: false, message: profErr.message }, 400);
+        return json(req, { success: false, message: 'Could not save salesperson profile.' }, 400);
       }
 
-      return json({ success: true, code: nextCode });
+      return json(req, { success: true, code: nextCode });
     }
 
     if (action === 'update') {
-      const code = String(payload?.id || '').trim();
+      const code = String(payload?.id || '').trim().toUpperCase();
       const name = String(payload?.name || '').trim();
       const newPin = String(payload?.pin || '').trim();
       const status = payload?.status === 'Inactive' ? 'Inactive' : 'Active';
 
-      if (!code || !name) {
-        return json({ success: false, message: 'Salesperson ID and name are required.' }, 400);
+      if (!CODE_RE.test(code)) {
+        return json(req, { success: false, message: 'Invalid salesperson ID.' }, 400);
       }
-      if (newPin && newPin.length < 6) {
-        return json({ success: false, message: 'New PIN / password must be at least 6 characters.' }, 400);
+      if (!name || name.length > 80) {
+        return json(req, { success: false, message: 'Enter a valid name (1-80 characters).' }, 400);
+      }
+      if (newPin && (newPin.length < 6 || newPin.length > 128)) {
+        return json(req, { success: false, message: 'New PIN / password must be 6-128 characters.' }, 400);
       }
 
       const { data: target, error: findErr } = await adminClient
@@ -141,7 +190,7 @@ Deno.serve(async (req) => {
         .maybeSingle();
 
       if (findErr || !target || target.role !== 'salesperson') {
-        return json({ success: false, message: 'Salesperson not found.' }, 404);
+        return json(req, { success: false, message: 'Salesperson not found.' }, 404);
       }
 
       const { error: updErr } = await adminClient
@@ -150,7 +199,7 @@ Deno.serve(async (req) => {
         .eq('id', target.id);
 
       if (updErr) {
-        return json({ success: false, message: updErr.message }, 400);
+        return json(req, { success: false, message: 'Could not update salesperson.' }, 400);
       }
 
       if (newPin) {
@@ -158,17 +207,17 @@ Deno.serve(async (req) => {
           password: newPin,
         });
         if (pwErr) {
-          return json({ success: false, message: pwErr.message }, 400);
+          return json(req, { success: false, message: 'Could not reset PIN / password.' }, 400);
         }
       }
 
-      return json({ success: true });
+      return json(req, { success: true });
     }
 
     if (action === 'disable') {
-      const code = String(payload?.id || '').trim();
-      if (!code) {
-        return json({ success: false, message: 'Salesperson ID is required.' }, 400);
+      const code = String(payload?.id || '').trim().toUpperCase();
+      if (!CODE_RE.test(code)) {
+        return json(req, { success: false, message: 'Invalid salesperson ID.' }, 400);
       }
       const { error } = await adminClient
         .from('profiles')
@@ -177,16 +226,13 @@ Deno.serve(async (req) => {
         .eq('role', 'salesperson');
 
       if (error) {
-        return json({ success: false, message: error.message }, 400);
+        return json(req, { success: false, message: 'Could not disable salesperson.' }, 400);
       }
-      return json({ success: true });
+      return json(req, { success: true });
     }
 
-    return json({ success: false, message: 'Unknown action.' }, 400);
-  } catch (err) {
-    return json(
-      { success: false, message: err instanceof Error ? err.message : 'Unexpected server error.' },
-      500
-    );
+    return json(req, { success: false, message: 'Unknown action.' }, 400);
+  } catch {
+    return json(req, { success: false, message: 'Unexpected server error.' }, 500);
   }
 });

@@ -190,10 +190,14 @@ export function App() {
   }, [loadingDb, db.salespersons, user, showToast]);
 
   const handleManualSync = async () => {
-    const fresh = await fetchDatabase(user);
-    setDb(fresh);
-    writeCachedDb(fresh, user);
-    showToast('Live inventory synced');
+    try {
+      const fresh = await fetchDatabase(user);
+      setDb(fresh);
+      writeCachedDb(fresh, user);
+      showToast('Live inventory synced');
+    } catch {
+      showToast('Could not sync right now. Check your internet connection.');
+    }
   };
 
   const handleConfirmOrder = async (shopName: string, cartItems: CartItem[], notes: string) => {

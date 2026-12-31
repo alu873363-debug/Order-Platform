@@ -1,16 +1,16 @@
 import { DistributionDatabase, Product, Salesperson, AppSettings } from '../types';
 
 export const INITIAL_SETTINGS: AppSettings = {
-  adminPin: 'admin123',
+  adminPin: '',
   currency: 'AED',
   companyName: 'ALMAS',
   lowStockThreshold: 15,
 };
 
 export const INITIAL_SALESPERSONS: Salesperson[] = [
-  { id: 'SP-01', name: 'Salesperson A', pin: '1111', status: 'Active' },
-  { id: 'SP-02', name: 'Salesperson B', pin: '2222', status: 'Active' },
-  { id: 'SP-03', name: 'Salesperson C', pin: '3333', status: 'Active' },
+  { id: 'SP-01', name: 'Salesperson A', pin: '', status: 'Active' },
+  { id: 'SP-02', name: 'Salesperson B', pin: '', status: 'Active' },
+  { id: 'SP-03', name: 'Salesperson C', pin: '', status: 'Active' },
 ];
 
 export const INITIAL_PRODUCTS: Product[] = [

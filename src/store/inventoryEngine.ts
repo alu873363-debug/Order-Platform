@@ -63,6 +63,12 @@ export async function getActiveSession(): Promise<SessionUser | null> {
 export async function signOutSession(): Promise<void> {
   if (isSupabaseConfigured) {
     await sbSignOut();
+    return;
+  }
+  try {
+    await fetch('/api/logout', { method: 'POST' });
+  } catch {
+    // Ignore transient network errors during sign-out
   }
 }
 

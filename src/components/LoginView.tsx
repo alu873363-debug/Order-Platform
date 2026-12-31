@@ -19,6 +19,40 @@ function getInitials(name: string): string {
   return `${parts[0][0]}${parts[parts.length - 1][0]}`.toUpperCase();
 }
 
+const MAX_FAILED_ATTEMPTS = 5;
+const BASE_LOCKOUT_SECONDS = 30;
+const LOCKOUT_STORAGE_KEY = 'almas_login_guard_v1';
+const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/;
+
+interface LoginGuardState {
+  failures: number;
+  lockUntil: number;
+  lockCount: number;
+}
+
+function readLoginGuard(): LoginGuardState {
+  try {
+    const raw = window.sessionStorage.getItem(LOCKOUT_STORAGE_KEY);
+    if (!raw) return { failures: 0, lockUntil: 0, lockCount: 0 };
+    const parsed = JSON.parse(raw) as Partial<LoginGuardState>;
+    return {
+      failures: Number(parsed.failures) || 0,
+      lockUntil: Number(parsed.lockUntil) || 0,
+      lockCount: Number(parsed.lockCount) || 0,
+    };
+  } catch {
+    return { failures: 0, lockUntil: 0, lockCount: 0 };
+  }
+}
+
+function writeLoginGuard(state: LoginGuardState) {
+  try {
+    window.sessionStorage.setItem(LOCKOUT_STORAGE_KEY, JSON.stringify(state));
+  } catch {
+    // Ignore storage restriction
+  }
+}
+
 export function LoginView({
   salespersons,
   settings,
@@ -37,6 +71,11 @@ export function LoginView({
   const [showPin, setShowPin] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [submitting, setSubmitting] = useState(false);
+  const [lockSecondsLeft, setLockSecondsLeft] = useState<number>(() => {
+    if (typeof window === 'undefined') return 0;
+    const guard = readLoginGuard();
+    return Math.max(0, Math.ceil((guard.lockUntil - Date.now()) / 1000));
+  });
 
   const reqIdRef = useRef(0);
   const abortRef = useRef<AbortController | null>(null);
@@ -111,17 +150,69 @@ export function LoginView({
     setError(null);
   };
 
+  useEffect(() => {
+    if (lockSecondsLeft <= 0) return;
+    const t = window.setInterval(() => {
+      const guard = readLoginGuard();
+      const left = Math.max(0, Math.ceil((guard.lockUntil - Date.now()) / 1000));
+      setLockSecondsLeft(left);
+    }, 1000);
+    return () => window.clearInterval(t);
+  }, [lockSecondsLeft]);
+
+  const registerFailedAttempt = () => {
+    const prev = readLoginGuard();
+    const failures = prev.failures + 1;
+    if (failures >= MAX_FAILED_ATTEMPTS) {
+      const lockCount = prev.lockCount + 1;
+      const durationSec = Math.min(300, BASE_LOCKOUT_SECONDS * Math.pow(2, lockCount - 1));
+      const next: LoginGuardState = {
+        failures: 0,
+        lockUntil: Date.now() + durationSec * 1000,
+        lockCount,
+      };
+      writeLoginGuard(next);
+      setLockSecondsLeft(durationSec);
+      return durationSec;
+    }
+    writeLoginGuard({ ...prev, failures });
+    return 0;
+  };
+
+  const resetLoginGuard = () => {
+    writeLoginGuard({ failures: 0, lockUntil: 0, lockCount: 0 });
+    setLockSecondsLeft(0);
+  };
+
   const runLogin = async (
     targetRole: 'salesperson' | 'admin',
     spId: string,
     cleanPin: string
   ) => {
+    const guard = readLoginGuard();
+    const activeLock = Math.max(0, Math.ceil((guard.lockUntil - Date.now()) / 1000));
+    if (activeLock > 0) {
+      setLockSecondsLeft(activeLock);
+      setError(`Too many failed attempts. Please wait ${activeLock} seconds and try again.`);
+      return;
+    }
     if (targetRole === 'salesperson' && !spId) {
       setError('Please select a salesperson.');
       return;
     }
+    if (targetRole === 'admin' && useSupabaseAuth) {
+      const trimmedEmail = adminEmail.trim().toLowerCase();
+      if (!trimmedEmail || !EMAIL_RE.test(trimmedEmail)) {
+        setError('Please enter a valid Admin email address.');
+        return;
+      }
+    }
     if (!cleanPin) {
-      setError('Please enter your PIN.');
+      setError(targetRole === 'admin' ? 'Please enter your password.' : 'Please enter your PIN.');
+      return;
+    }
+    if (cleanPin.length > 128) {
+      setError('Invalid credentials.');
       return;
     }
 
@@ -136,7 +227,7 @@ export function LoginView({
     try {
       const selectedSp = activeSalespersons.find((s) => s.id === spId);
       const emailOverride =
-        targetRole === 'admin' ? adminEmail.trim() : selectedSp?.email || undefined;
+        targetRole === 'admin' ? adminEmail.trim().toLowerCase() : selectedSp?.email || undefined;
       const res = await authenticateUser(
         targetRole,
         spId,
@@ -146,9 +237,15 @@ export function LoginView({
       );
       if (reqIdRef.current !== myReqId) return;
       if (!res.success || !res.user) {
-        setError(res.message || 'Authentication failed.');
+        const lockedFor = registerFailedAttempt();
+        setError(
+          lockedFor > 0
+            ? `Too many failed attempts. Sign-in paused for ${lockedFor} seconds.`
+            : res.message || 'Invalid sign-in details.'
+        );
         return;
       }
+      resetLoginGuard();
       onLoginSuccess(res.user);
     } catch (err) {
       if (err instanceof DOMException && err.name === 'AbortError') return;
@@ -165,21 +262,6 @@ export function LoginView({
   const handleSubmit = (e: React.FormEvent) => {
     e.preventDefault();
     void runLogin(role, selectedSpId, pin.trim());
-  };
-
-  const handleQuickFill = (
-    targetRole: 'salesperson' | 'admin',
-    spId?: string,
-    quickPin?: string
-  ) => {
-    setRole(targetRole);
-    if (spId) setSelectedSpId(spId);
-    setShowPin(false);
-    setError(null);
-    if (quickPin) {
-      setPin(quickPin);
-      void runLogin(targetRole, spId || '', quickPin.trim());
-    }
   };
 
   return (
@@ -343,6 +425,7 @@ export function LoginView({
                 <input
                   id="admin-email"
                   type="email"
+                  maxLength={160}
                   value={adminEmail}
                   onChange={(e) => setAdminEmail(e.target.value)}
                   placeholder="admin@almas.app"
@@ -368,6 +451,7 @@ export function LoginView({
                 <input
                   id="access-pin"
                   type={showPin ? 'text' : 'password'}
+                  maxLength={128}
                   value={pin}
                   onChange={(e) => setPin(e.target.value)}
                   placeholder={
@@ -403,46 +487,27 @@ export function LoginView({
 
             <button
               type="submit"
-              disabled={submitting || (role === 'salesperson' && activeSalespersons.length === 0)}
+              disabled={
+                submitting ||
+                lockSecondsLeft > 0 ||
+                (role === 'salesperson' && activeSalespersons.length === 0)
+              }
               className={`flex h-12 w-full items-center justify-center gap-2 rounded-xl px-4 text-sm font-bold text-white shadow-sm transition-all active:scale-[0.99] disabled:opacity-50 whitespace-nowrap ${
                 role === 'admin'
                   ? 'bg-gradient-to-r from-emerald-600 to-teal-600 hover:from-emerald-700 hover:to-teal-700'
                   : 'bg-gradient-to-r from-blue-600 to-indigo-600 hover:from-blue-700 hover:to-indigo-700'
               }`}
             >
-              <span>{submitting ? 'Logging in...' : 'Sign In'}</span>
+              <span>
+                {lockSecondsLeft > 0
+                  ? `Wait ${lockSecondsLeft}s to retry`
+                  : submitting
+                    ? 'Logging in...'
+                    : 'Sign In'}
+              </span>
               <ArrowRight className="h-4 w-4" />
             </button>
           </form>
-
-          {!useSupabaseAuth && (
-            <div className="mt-6 border-t border-slate-100 pt-5">
-              <p className="text-xs font-medium text-slate-500 mb-2.5">
-                Quick Access Accounts
-              </p>
-              <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
-                {activeSalespersons.slice(0, 3).map((sp) => (
-                  <button
-                    key={sp.id}
-                    type="button"
-                    onClick={() => handleQuickFill('salesperson', sp.id, sp.pin)}
-                    className="flex h-10 items-center justify-between rounded-xl border border-slate-200 bg-slate-50/70 px-3.5 text-left text-xs font-semibold text-slate-700 transition-colors hover:border-blue-300 hover:bg-blue-50/40 whitespace-nowrap"
-                  >
-                    <span className="truncate">{sp.name}</span>
-                    <span className="font-mono text-[11px] font-medium text-slate-500">{sp.pin}</span>
-                  </button>
-                ))}
-                <button
-                  type="button"
-                  onClick={() => handleQuickFill('admin', undefined, settings.adminPin)}
-                  className="flex h-10 items-center justify-between rounded-xl border border-slate-300 bg-slate-900 px-3.5 text-left text-xs font-semibold text-white transition-colors hover:bg-slate-800 whitespace-nowrap"
-                >
-                  <span>Admin Console</span>
-                  <span className="font-mono text-[11px] text-slate-300">{settings.adminPin}</span>
-                </button>
-              </div>
-            </div>
-          )}
         </div>
       </div>
     </div>

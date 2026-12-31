@@ -28,15 +28,28 @@ export function AdminSettingsTab({
 
   const handleSaveSettings = (e: React.FormEvent) => {
     e.preventDefault();
+    const cleanName = companyName.trim().slice(0, 80) || 'ALMAS';
+    const cleanCurrency = (currency.trim().replace(/[^a-zA-Z]/g, '').slice(0, 6) || 'AED').toUpperCase();
+    const parsedThreshold = Number(lowStockThreshold);
+    const safeThreshold =
+      Number.isFinite(parsedThreshold) && parsedThreshold >= 1
+        ? Math.min(100000, Math.floor(parsedThreshold))
+        : 15;
+
     const patch: Partial<AppSettings> = {
-      companyName: companyName.trim() || 'ALMAS',
-      currency: (currency.trim() || 'AED').toUpperCase(),
-      lowStockThreshold: Math.max(1, Number(lowStockThreshold) || 15),
+      companyName: cleanName,
+      currency: cleanCurrency,
+      lowStockThreshold: safeThreshold,
     };
-    if (!useSupabaseAuth) {
-      patch.adminPin = adminPin.trim() || 'admin123';
+    if (!useSupabaseAuth && adminPin.trim().length > 0) {
+      if (adminPin.trim().length < 6) {
+        onToast('Admin PIN / password must be at least 6 characters.');
+        return;
+      }
+      patch.adminPin = adminPin.trim().slice(0, 64);
     }
     onUpdateSettings(patch);
+    setAdminPin('');
     onToast('Settings saved');
   };
 
@@ -109,6 +122,7 @@ export function AdminSettingsTab({
             <label className="block text-xs font-semibold text-slate-700 mb-1.5">Company Name</label>
             <input
               type="text"
+              maxLength={80}
               value={companyName}
               onChange={(e) => setCompanyName(e.target.value)}
               className="h-10 w-full rounded-xl border border-slate-300 bg-white px-3 text-sm"
@@ -118,16 +132,20 @@ export function AdminSettingsTab({
             <label className="block text-xs font-semibold text-slate-700 mb-1.5">Currency Code</label>
             <input
               type="text"
+              maxLength={6}
               value={currency}
-              onChange={(e) => setCurrency(e.target.value)}
+              onChange={(e) => setCurrency(e.target.value.replace(/[^a-zA-Z]/g, ''))}
               className="h-10 w-full rounded-xl border border-slate-300 bg-white px-3 font-mono text-sm uppercase"
             />
           </div>
           {!useSupabaseAuth && (
             <div>
-              <label className="block text-xs font-semibold text-slate-700 mb-1.5">Admin PIN</label>
+              <label className="block text-xs font-semibold text-slate-700 mb-1.5">New Admin PIN</label>
               <input
-                type="text"
+                type="password"
+                maxLength={64}
+                autoComplete="new-password"
+                placeholder="Min 6 chars (leave blank to keep)"
                 value={adminPin}
                 onChange={(e) => setAdminPin(e.target.value)}
                 className="h-10 w-full rounded-xl border border-slate-300 bg-white px-3 font-mono text-sm"
@@ -139,6 +157,8 @@ export function AdminSettingsTab({
             <input
               type="number"
               min={1}
+              max={100000}
+              step={1}
               value={lowStockThreshold}
               onChange={(e) => setLowStockThreshold(e.target.value)}
               className="h-10 w-full rounded-xl border border-slate-300 bg-white px-3 font-mono text-sm tabular-nums"

@@ -361,13 +361,19 @@ export function SalespersonWorkspace({
 
   const setProductPrice = useCallback((productId: string, rawPrice: number) => {
     setOrderError(null);
-    const nextPrice = Math.max(0, Math.round((Number(rawPrice) || 0) * 100) / 100);
+    const parsed = Number(rawPrice);
+    const nextPrice = Number.isFinite(parsed)
+      ? Math.min(10_000_000, Math.max(0, Math.round(parsed * 100) / 100))
+      : 0;
     setCartPrices((prev) => ({ ...prev, [productId]: nextPrice }));
   }, []);
 
   const setProductQty = useCallback((product: Product, rawQty: number) => {
     setOrderError(null);
-    const qty = Math.max(0, Math.round((Number(rawQty) || 0) * 100) / 100);
+    const parsed = Number(rawQty);
+    const qty = Number.isFinite(parsed)
+      ? Math.min(10_000_000, Math.max(0, Math.round(parsed * 100) / 100))
+      : 0;
     if (product.stock <= 0 || qty === 0) {
       setCart((prev) => {
         if (prev[product.id] === undefined) return prev;
@@ -453,11 +459,20 @@ export function SalespersonWorkspace({
       setShopFormErr('You are offline. Reconnect to save a new shop.');
       return;
     }
+    const cleanName = newShopName.trim();
+    if (!cleanName || cleanName.length > 100) {
+      setShopFormErr('Enter a valid shop name (1-100 characters).');
+      return;
+    }
+    if (newShopPhone.trim() && !/^[0-9+\-\s()]{5,25}$/.test(newShopPhone.trim())) {
+      setShopFormErr('Enter a valid phone number.');
+      return;
+    }
     const res = await onSaveShop({
       id: editingShopId || undefined,
-      name: newShopName,
-      area: newShopArea,
-      phone: newShopPhone,
+      name: cleanName,
+      area: newShopArea.trim().slice(0, 120),
+      phone: newShopPhone.trim().slice(0, 25),
     });
     if (!res.success) {
       setShopFormErr(res.message || 'Could not save shop.');
@@ -477,7 +492,15 @@ export function SalespersonWorkspace({
 
   const handleQuickAddShopInCart = async () => {
     setQuickShopErr(null);
-    const res = await onSaveShop({ name: quickShopName, area: quickShopArea });
+    const cleanName = quickShopName.trim();
+    if (!cleanName || cleanName.length > 100) {
+      setQuickShopErr('Enter a valid shop name (1-100 characters).');
+      return;
+    }
+    const res = await onSaveShop({
+      name: cleanName,
+      area: quickShopArea.trim().slice(0, 120),
+    });
     if (!res.success) {
       if (res.shop) {
         setSelectedShopName(res.shop.name);
@@ -721,6 +744,7 @@ export function SalespersonWorkspace({
                     </p>
                     <input
                       type="text"
+                      maxLength={100}
                       value={quickShopName}
                       onChange={(e) => setQuickShopName(e.target.value)}
                       placeholder="Shop name (required)"
@@ -728,6 +752,7 @@ export function SalespersonWorkspace({
                     />
                     <input
                       type="text"
+                      maxLength={120}
                       value={quickShopArea}
                       onChange={(e) => setQuickShopArea(e.target.value)}
                       placeholder="Area / Location (optional)"
@@ -756,6 +781,7 @@ export function SalespersonWorkspace({
                   <input
                     id="mobile-order-notes"
                     type="text"
+                    maxLength={300}
                     value={notes}
                     onChange={(e) => setNotes(e.target.value)}
                     placeholder="Delivery timing or instructions"
@@ -943,6 +969,7 @@ export function SalespersonWorkspace({
                     id="shop-name-field"
                     type="text"
                     required
+                    maxLength={100}
                     value={newShopName}
                     onChange={(e) => {
                       setNewShopName(e.target.value);
@@ -962,6 +989,7 @@ export function SalespersonWorkspace({
                     <input
                       id="shop-area-field"
                       type="text"
+                      maxLength={120}
                       value={newShopArea}
                       onChange={(e) => setNewShopArea(e.target.value)}
                       placeholder="Optional"
@@ -975,6 +1003,7 @@ export function SalespersonWorkspace({
                     <input
                       id="shop-phone-field"
                       type="tel"
+                      maxLength={25}
                       value={newShopPhone}
                       onChange={(e) => setNewShopPhone(e.target.value)}
                       placeholder="Optional"

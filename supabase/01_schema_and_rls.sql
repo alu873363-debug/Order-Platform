@@ -388,8 +388,8 @@ begin
     );
   end if;
 
-  v_clean_shop := btrim(coalesce(p_shop_name, ''));
-  v_clean_notes := btrim(coalesce(p_notes, ''));
+  v_clean_shop := left(btrim(coalesce(p_shop_name, '')), 120);
+  v_clean_notes := left(btrim(coalesce(p_notes, '')), 400);
 
   if v_clean_shop = '' then
     return jsonb_build_object(
@@ -399,11 +399,11 @@ begin
     );
   end if;
 
-  if p_items is null or jsonb_typeof(p_items) <> 'array' then
+  if p_items is null or jsonb_typeof(p_items) <> 'array' or jsonb_array_length(p_items) > 250 then
     return jsonb_build_object(
       'success', false,
       'code', 'VALIDATION_ERROR',
-      'message', 'Add at least one product.'
+      'message', 'Add between 1 and 250 products.'
     );
   end if;
 
@@ -509,9 +509,11 @@ begin
   loop
     select * into v_prod from public.products where id = v_req.product_id for update;
 
-    v_qty := v_req.qty;
+    v_qty := least(10000000::numeric, v_req.qty);
     v_unit_price := case
-      when v_req.raw_price is not null and btrim(v_req.raw_price) ~ '^[0-9]+(\.[0-9]+)?$'
+      when v_req.raw_price is not null
+        and btrim(v_req.raw_price) ~ '^[0-9]+(\.[0-9]+)?$'
+        and btrim(v_req.raw_price)::numeric <= 10000000
         then round(btrim(v_req.raw_price)::numeric, 2)
       else v_prod.price
     end;
@@ -868,11 +870,11 @@ set search_path = public
 as $$
 declare
   v_admin_name text;
-  v_clean_name text := btrim(coalesce(p_name, ''));
-  v_cat text := upper(coalesce(nullif(btrim(p_category), ''), 'GENERAL'));
-  v_unit text := upper(coalesce(nullif(btrim(p_unit), ''), 'PCS'));
-  v_price numeric(14,2) := greatest(0, round(coalesce(p_price, 0), 2));
-  v_stock numeric(14,2) := round(coalesce(p_stock, 0), 2);
+  v_clean_name text := left(btrim(coalesce(p_name, '')), 160);
+  v_cat text := left(upper(coalesce(nullif(btrim(p_category), ''), 'GENERAL')), 60);
+  v_unit text := left(upper(coalesce(nullif(btrim(p_unit), ''), 'PCS')), 20);
+  v_price numeric(14,2) := least(10000000::numeric, greatest(0, round(coalesce(p_price, 0), 2)));
+  v_stock numeric(14,2) := least(10000000::numeric, round(coalesce(p_stock, 0), 2));
   v_status text := case when p_status = 'Inactive' then 'Inactive' else 'Active' end;
   v_existing public.products%rowtype;
   v_delta numeric(14,2);
@@ -1028,8 +1030,11 @@ begin
   if not public.is_active_admin() then
     return jsonb_build_object('success', false, 'message', 'Admin access required.');
   end if;
-  if p_rows is null or jsonb_typeof(p_rows) <> 'array' then
+  if p_rows is null or jsonb_typeof(p_rows) <> 'array' or jsonb_array_length(p_rows) = 0 then
     return jsonb_build_object('success', false, 'message', 'No product rows provided.');
+  end if;
+  if jsonb_array_length(p_rows) > 5000 then
+    return jsonb_build_object('success', false, 'message', 'Import limit exceeded (max 5000 rows).');
   end if;
 
   select name into v_admin_name from public.profiles where id = auth.uid();
@@ -1167,9 +1172,9 @@ set search_path = public
 as $$
 declare
   v_profile public.profiles%rowtype;
-  v_clean_name text := btrim(coalesce(p_name, ''));
-  v_clean_area text := btrim(coalesce(p_area, ''));
-  v_clean_phone text := btrim(coalesce(p_phone, ''));
+  v_clean_name text := left(btrim(coalesce(p_name, '')), 100);
+  v_clean_area text := left(btrim(coalesce(p_area, '')), 120);
+  v_clean_phone text := left(btrim(coalesce(p_phone, '')), 25);
   v_dup public.shops%rowtype;
   v_max_num bigint;
   v_new_id text;

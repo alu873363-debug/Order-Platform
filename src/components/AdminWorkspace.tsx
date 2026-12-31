@@ -391,13 +391,28 @@ export function AdminWorkspace({
   const handleSaveProductSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!productModal) return;
+    const cleanName = productModal.name.trim();
+    if (!cleanName || cleanName.length > 160) {
+      setProductModalErr('Enter a valid product name (1-160 characters).');
+      return;
+    }
+    const price = Number(productModal.price);
+    const stock = Number(productModal.stock);
+    if (!Number.isFinite(price) || price < 0 || price > 10_000_000) {
+      setProductModalErr('Enter a valid non-negative price.');
+      return;
+    }
+    if (!Number.isFinite(stock) || stock < 0 || stock > 10_000_000) {
+      setProductModalErr('Enter a valid non-negative stock quantity.');
+      return;
+    }
     const res = await onSaveProduct({
       id: productModal.id,
-      category: productModal.category,
-      name: productModal.name,
-      unit: productModal.unit,
-      price: Number(productModal.price) || 0,
-      stock: Number(productModal.stock) || 0,
+      category: productModal.category.trim().slice(0, 60),
+      name: cleanName,
+      unit: productModal.unit.trim().slice(0, 20),
+      price: Math.round(price * 100) / 100,
+      stock: Math.round(stock * 100) / 100,
       status: productModal.status,
     });
     if (!res.success) {
@@ -411,10 +426,15 @@ export function AdminWorkspace({
   const handleAdjustStockSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!adjustModal) return;
+    const delta = Number(adjustModal.delta);
+    if (!Number.isFinite(delta) || delta === 0 || Math.abs(delta) > 10_000_000) {
+      setAdjustErr('Enter a valid non-zero quantity adjustment.');
+      return;
+    }
     const res = await onAdjustStock(
       adjustModal.product.id,
-      Number(adjustModal.delta) || 0,
-      adjustModal.note
+      Math.round(delta * 100) / 100,
+      adjustModal.note.trim().slice(0, 240)
     );
     if (!res.success) {
       setAdjustErr(res.message || 'Invalid stock adjustment.');
@@ -435,19 +455,37 @@ export function AdminWorkspace({
         return;
       }
       setPendingImport({ fileName: file.name, rows: parsed });
-    } catch {
-      onToast('Could not read file — upload .xlsx or .csv');
+    } catch (err) {
+      const msg = err instanceof Error && /10 MB|Only \.xlsx/i.test(err.message)
+        ? err.message
+        : 'Could not read file — upload .xlsx or .csv';
+      onToast(msg);
     }
   };
 
   const handleSaveSalespersonSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!spModal) return;
+    const cleanName = spModal.name.trim();
+    const cleanEmail = spModal.email.trim().toLowerCase();
+    const cleanPin = spModal.pin.trim();
+    if (!cleanName || cleanName.length > 80) {
+      setSpModalErr('Enter a valid full name (1-80 characters).');
+      return;
+    }
+    if (useSupabaseAuth && !spModal.id && !/^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/.test(cleanEmail)) {
+      setSpModalErr('Enter a valid login email address.');
+      return;
+    }
+    if (cleanPin && (cleanPin.length < 6 || cleanPin.length > 128)) {
+      setSpModalErr('PIN / password must be 6-128 characters.');
+      return;
+    }
     const res = await onSaveSalesperson({
       id: spModal.id,
-      name: spModal.name,
-      email: spModal.email.trim(),
-      pin: spModal.pin,
+      name: cleanName,
+      email: cleanEmail,
+      pin: cleanPin,
       status: spModal.status,
     });
     if (!res.success) {
@@ -2228,6 +2266,7 @@ export function AdminWorkspace({
               <input
                 type="text"
                 required
+                maxLength={80}
                 value={spModal.name}
                 onChange={(e) => setSpModal({ ...spModal, name: e.target.value })}
                 placeholder="e.g., Salesperson D or Ahmed Ali"
@@ -2243,6 +2282,7 @@ export function AdminWorkspace({
                   type="email"
                   required={!spModal.id}
                   readOnly={Boolean(spModal.id)}
+                  maxLength={160}
                   value={spModal.email}
                   onChange={(e) => setSpModal({ ...spModal, email: e.target.value })}
                   placeholder="e.g., ahmed@almas.app"
@@ -2254,10 +2294,12 @@ export function AdminWorkspace({
             )}
             <div>
               <label className="block text-xs font-semibold text-slate-700 mb-1">
-                {useSupabaseAuth && spModal.id ? 'New PIN / Password (optional)' : 'Access PIN'}
+                {useSupabaseAuth && spModal.id ? 'New PIN / Password (optional)' : 'Access PIN / Password'}
               </label>
               <input
-                type="text"
+                type="password"
+                autoComplete="new-password"
+                maxLength={128}
                 required={!useSupabaseAuth || !spModal.id}
                 value={spModal.pin}
                 onChange={(e) => setSpModal({ ...spModal, pin: e.target.value })}
@@ -2266,7 +2308,7 @@ export function AdminWorkspace({
                     ? spModal.id
                       ? 'Leave blank to keep current PIN'
                       : 'Minimum 6 characters'
-                    : '4-digit PIN'
+                    : 'Minimum 6 characters'
                 }
                 className="h-10 w-full rounded-xl border border-slate-300 px-3 font-mono text-sm"
               />
