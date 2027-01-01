@@ -72,7 +72,17 @@ function readCachedDb(scope: SessionUser | null): DistributionDatabase | null {
     const raw = window.localStorage.getItem(key);
     if (!raw) return null;
     const parsed = JSON.parse(raw) as DistributionDatabase;
-    if (!parsed || !Array.isArray(parsed.products)) return null;
+    if (
+      !parsed ||
+      !Array.isArray(parsed.products) ||
+      !Array.isArray(parsed.salespersons) ||
+      !Array.isArray(parsed.shops) ||
+      !Array.isArray(parsed.orders) ||
+      !Array.isArray(parsed.stockTransactions) ||
+      !parsed.settings
+    ) {
+      return null;
+    }
     return parsed;
   } catch {
     return null;
@@ -105,6 +115,8 @@ export function App() {
   const [authChecking, setAuthChecking] = useState(isSupabaseMode);
   const [db, setDb] = useState<DistributionDatabase>(() => readCachedDb(readSavedSession()) || createInitialDatabase());
   const [loadingDb, setLoadingDb] = useState(() => readCachedDb(readSavedSession()) === null);
+  const [serverVerified, setServerVerified] = useState(false);
+  const [syncing, setSyncing] = useState(false);
   const [toast, setToast] = useState<string | null>(null);
 
   const showToast = useCallback((msg: string) => {
@@ -113,6 +125,27 @@ export function App() {
       setToast((prev) => (prev === msg ? null : prev));
     }, 2800);
   }, []);
+
+  const commitDb = useCallback(
+    (nextDb: DistributionDatabase, scopeOverride?: SessionUser | null) => {
+      const targetScope = scopeOverride === undefined ? user : scopeOverride;
+      setDb(nextDb);
+      writeCachedDb(nextDb, targetScope);
+    },
+    [user]
+  );
+
+  // Subtle network status feedback on mobile connections
+  useEffect(() => {
+    const onOffline = () => showToast('You are offline — showing saved stock until reconnected.');
+    const onOnline = () => showToast('Back online — syncing live inventory.');
+    window.addEventListener('offline', onOffline);
+    window.addEventListener('online', onOnline);
+    return () => {
+      window.removeEventListener('offline', onOffline);
+      window.removeEventListener('online', onOnline);
+    };
+  }, [showToast]);
 
   // Verify real Supabase Auth session on startup and watch sign-out events
   useEffect(() => {
@@ -146,11 +179,13 @@ export function App() {
     if (authChecking) return;
     let mounted = true;
     const activeScope = user;
+    setServerVerified(false);
     void fetchDatabase(activeScope)
       .then((initial) => {
         if (!mounted) return;
         setDb(initial);
         writeCachedDb(initial, activeScope);
+        setServerVerified(true);
         setLoadingDb(false);
       })
       .catch(() => {
@@ -163,6 +198,7 @@ export function App() {
       if (!mounted) return;
       setDb(freshDb);
       writeCachedDb(freshDb, activeScope);
+      setServerVerified(true);
     }, activeScope);
 
     return () => {
@@ -171,9 +207,9 @@ export function App() {
     };
   }, [authChecking, user?.role, user?.id]);
 
-  // Enforce real-time salesperson name and access status changes from Admin (wait until initial DB finishes loading)
+  // Enforce real-time salesperson name and access status changes ONLY after a verified server fetch
   useEffect(() => {
-    if (loadingDb || !user || user.role !== 'salesperson') return;
+    if (loadingDb || !serverVerified || !user || user.role !== 'salesperson') return;
     const sp = db.salespersons.find((s) => s.id === user.id);
     if (!sp || sp.status !== 'Active') {
       writeSavedSession(null);
@@ -187,65 +223,105 @@ export function App() {
       writeSavedSession(updated);
       setUser(updated);
     }
-  }, [loadingDb, db.salespersons, user, showToast]);
+  }, [loadingDb, serverVerified, db.salespersons, user, showToast]);
 
   const handleManualSync = async () => {
+    if (syncing) return;
+    setSyncing(true);
     try {
       const fresh = await fetchDatabase(user);
-      setDb(fresh);
-      writeCachedDb(fresh, user);
+      commitDb(fresh, user);
+      setServerVerified(true);
       showToast('Live inventory synced');
     } catch {
       showToast('Could not sync right now. Check your internet connection.');
+    } finally {
+      setSyncing(false);
     }
   };
 
   const handleConfirmOrder = async (shopName: string, cartItems: CartItem[], notes: string) => {
     if (!user) return { success: false, message: 'Session expired. Please sign in again.' };
-    const { result, db: nextDb } = await submitAtomicOrder(user, shopName, cartItems, notes);
-    setDb(nextDb);
-    if (result.success && result.order) {
-      showToast(`Order ${result.order.orderId} confirmed`);
-      return { success: true, order: result.order };
+    try {
+      const { result, db: nextDb } = await submitAtomicOrder(user, shopName, cartItems, notes);
+      commitDb(nextDb, user);
+      if (result.success && result.order) {
+        showToast(`Order ${result.order.orderId} confirmed`);
+        return { success: true, order: result.order };
+      }
+      return {
+        success: false,
+        message: result.message || 'Insufficient stock. Quantities updated.',
+      };
+    } catch {
+      return {
+        success: false,
+        message: 'Connection interrupted. Please check internet and try again.',
+      };
     }
-    return {
-      success: false,
-      message: result.message || 'Insufficient stock. Quantities updated.',
-    };
   };
 
   const handleSaveProduct = async (payload: Omit<Product, 'id'> & { id?: string }) => {
-    const res = await adminSaveProduct(payload);
-    setDb(res.db);
-    return { success: res.success, message: res.message };
+    try {
+      const res = await adminSaveProduct(payload);
+      commitDb(res.db);
+      return { success: res.success, message: res.message };
+    } catch (err) {
+      return {
+        success: false,
+        message: err instanceof Error ? err.message : 'Could not save product.',
+      };
+    }
   };
 
   const handleAdjustStock = async (productId: string, deltaQty: number, note: string) => {
-    const res = await adminAdjustStock(productId, deltaQty, note);
-    setDb(res.db);
-    return { success: res.success, message: res.message };
+    try {
+      const res = await adminAdjustStock(productId, deltaQty, note);
+      commitDb(res.db);
+      return { success: res.success, message: res.message };
+    } catch (err) {
+      return {
+        success: false,
+        message: err instanceof Error ? err.message : 'Could not update stock.',
+      };
+    }
   };
 
   const handleDeleteProduct = async (productId: string) => {
-    const nextDb = await adminDeleteProduct(productId);
-    setDb(nextDb);
+    try {
+      const nextDb = await adminDeleteProduct(productId);
+      commitDb(nextDb);
+    } catch {
+      showToast('Could not delete product. Check connection and try again.');
+    }
   };
 
   const handleImportProducts = async (rows: ParsedProductRow[], mode: 'merge' | 'replace') => {
     const res = await adminImportProducts(rows, mode);
-    setDb(res.db);
+    commitDb(res.db);
     return res.importedCount;
   };
 
   const handleSaveSalesperson = async (payload: Omit<Salesperson, 'id'> & { id?: string }) => {
-    const res = await adminSaveSalesperson(payload);
-    setDb(res.db);
-    return { success: res.success, message: res.message };
+    try {
+      const res = await adminSaveSalesperson(payload);
+      commitDb(res.db);
+      return { success: res.success, message: res.message };
+    } catch (err) {
+      return {
+        success: false,
+        message: err instanceof Error ? err.message : 'Could not save salesperson.',
+      };
+    }
   };
 
   const handleDeleteSalesperson = async (id: string) => {
-    const nextDb = await adminDeleteSalesperson(id);
-    setDb(nextDb);
+    try {
+      const nextDb = await adminDeleteSalesperson(id);
+      commitDb(nextDb);
+    } catch {
+      showToast('Could not update salesperson access.');
+    }
   };
 
   const handleEditOrder = async (
@@ -254,25 +330,47 @@ export function App() {
     notes: string,
     items: { productId: string; qty: number; price?: number }[]
   ) => {
-    const res = await adminEditOrder(orderId, shopName, notes, items);
-    setDb(res.db);
-    return { success: res.success, message: res.message };
+    try {
+      const res = await adminEditOrder(orderId, shopName, notes, items);
+      commitDb(res.db);
+      return { success: res.success, message: res.message };
+    } catch (err) {
+      return {
+        success: false,
+        message: err instanceof Error ? err.message : 'Could not update order.',
+      };
+    }
   };
 
   const handleCancelOrder = async (orderId: string, reason: string) => {
-    const res = await adminCancelOrder(orderId, reason);
-    setDb(res.db);
-    return { success: res.success, message: res.message };
+    try {
+      const res = await adminCancelOrder(orderId, reason);
+      commitDb(res.db);
+      return { success: res.success, message: res.message };
+    } catch (err) {
+      return {
+        success: false,
+        message: err instanceof Error ? err.message : 'Could not cancel order.',
+      };
+    }
   };
 
   const handleUpdateSettings = async (patch: Partial<AppSettings>) => {
-    const nextDb = await adminUpdateSettings(patch);
-    setDb(nextDb);
+    try {
+      const nextDb = await adminUpdateSettings(patch);
+      commitDb(nextDb);
+    } catch {
+      showToast('Could not save settings. Please try again.');
+    }
   };
 
   const handleResetDemo = async () => {
-    const nextDb = await resetDemoDatabase();
-    setDb(nextDb);
+    try {
+      const nextDb = await resetDemoDatabase();
+      commitDb(nextDb);
+    } catch {
+      showToast('Could not reset data right now.');
+    }
   };
 
   const handleSaveShop = async (payload: {
@@ -281,18 +379,26 @@ export function App() {
     area?: string;
     phone?: string;
   }) => {
-    const res = await saveShopRecord(user?.name || 'Salesperson', payload, user);
-    setDb(res.db);
-    if (res.success && res.shop) {
-      showToast(`Saved shop "${res.shop.name}"`);
+    try {
+      const res = await saveShopRecord(user?.name || 'Salesperson', payload, user);
+      commitDb(res.db, user);
+      if (res.success && res.shop) {
+        showToast(`Saved shop "${res.shop.name}"`);
+      }
+      return { success: res.success, message: res.message, shop: res.shop };
+    } catch {
+      return { success: false, message: 'Could not save shop. Check connection and try again.' };
     }
-    return { success: res.success, message: res.message, shop: res.shop };
   };
 
   const handleDeleteShop = async (shopId: string) => {
-    const nextDb = await deleteShopRecord(shopId);
-    setDb(nextDb);
-    showToast('Shop removed');
+    try {
+      const nextDb = await deleteShopRecord(shopId);
+      commitDb(nextDb);
+      showToast('Shop removed');
+    } catch {
+      showToast('Could not remove shop. Please try again.');
+    }
   };
 
   if (authChecking || loadingDb) {
@@ -351,10 +457,11 @@ export function App() {
             <button
               type="button"
               onClick={() => void handleManualSync()}
-              className="inline-flex items-center gap-1.5 font-semibold text-emerald-700 hover:text-emerald-800 transition-colors"
+              disabled={syncing}
+              className="inline-flex items-center gap-1.5 font-semibold text-emerald-700 hover:text-emerald-800 disabled:opacity-60 transition-colors"
             >
-              <RefreshCw className="h-3.5 w-3.5" />
-              <span>Live Sync</span>
+              <RefreshCw className={`h-3.5 w-3.5 ${syncing ? 'animate-spin' : ''}`} />
+              <span>{syncing ? 'Syncing...' : 'Live Sync'}</span>
             </button>
           </div>
 
@@ -364,10 +471,11 @@ export function App() {
             <button
               type="button"
               onClick={() => void handleManualSync()}
+              disabled={syncing}
               aria-label="Sync stock"
-              className="flex h-9 w-9 items-center justify-center rounded-xl border border-emerald-200 bg-emerald-50 text-emerald-700 hover:bg-emerald-100 sm:hidden"
+              className="flex h-9 w-9 items-center justify-center rounded-xl border border-emerald-200 bg-emerald-50 text-emerald-700 hover:bg-emerald-100 disabled:opacity-60 sm:hidden"
             >
-              <RefreshCw className="h-4 w-4" />
+              <RefreshCw className={`h-4 w-4 ${syncing ? 'animate-spin' : ''}`} />
             </button>
             <button
               type="button"

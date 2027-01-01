@@ -7,7 +7,7 @@
     "predev": "[ -d node_modules/.bin ] || bun install || npm install",
     "dev": "tsx server.ts",
     "prebuild": "[ -d node_modules/.bin ] || bun install || npm install",
-    "build": "tsc --noEmit && vite build && node -e \"require('fs').rmSync('dist/_redirects',{force:true})\"",
+    "build": "tsc --noEmit && vite build && node -e \"const fs=require('fs');fs.rmSync('dist/_redirects',{force:true});fs.rmSync('dist/assets/aistudio',{recursive:true,force:true})\"",
     "start": "node server.ts",
     "preview": "vite preview",
     "prelint": "[ -d node_modules/.bin ] || bun install || npm install",

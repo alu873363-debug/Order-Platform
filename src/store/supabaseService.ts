@@ -221,10 +221,31 @@ function mapProfileToSalesperson(p: ProfileRow): Salesperson {
 }
 
 let cachedRev = 1;
+let lastDirectFetchAt = 0;
+let lastSnapshot: DistributionDatabase | null = null;
+let lastSnapshotScopeKey = '';
+
 const nextRev = () => {
   cachedRev += 1;
   return cachedRev;
 };
+
+function scopeKeyOf(scope?: SessionUser | null): string {
+  return scope ? `${scope.role}:${scope.id}` : 'public';
+}
+
+function recordSnapshot(scope: SessionUser | null | undefined, db: DistributionDatabase): DistributionDatabase {
+  lastSnapshot = db;
+  lastSnapshotScopeKey = scopeKeyOf(scope);
+  lastDirectFetchAt = Date.now();
+  return db;
+}
+
+function assertNoError(err: { message?: string } | null | undefined, fallback: string) {
+  if (err) {
+    throw new Error(toSafeErrorMessage(err, fallback));
+  }
+}
 
 export async function sbGetActiveSession(): Promise<SessionUser | null> {
   const client = requireClient();
@@ -250,8 +271,14 @@ export async function sbGetActiveSession(): Promise<SessionUser | null> {
 }
 
 export async function sbSignOut(): Promise<void> {
+  lastSnapshot = null;
+  lastSnapshotScopeKey = '';
   const client = requireClient();
-  await client.auth.signOut();
+  try {
+    await client.auth.signOut();
+  } catch {
+    // Allow local sign-out to complete even if device is offline
+  }
 }
 
 export function sbOnAuthStateChange(onSignedOut: () => void): () => void {
@@ -358,6 +385,9 @@ export async function sbFetchDatabase(scope?: SessionUser | null): Promise<Distr
       client.rpc('get_public_branding'),
     ]);
 
+    assertNoError(loginOptsRes.error, 'Could not load sign-in options.');
+    assertNoError(brandingRes.error, 'Could not load workspace details.');
+
     const salespersons: Salesperson[] = (
       (loginOptsRes.data as { code: string; name: string; email?: string }[] | null) || []
     ).map((r) => ({
@@ -370,7 +400,7 @@ export async function sbFetchDatabase(scope?: SessionUser | null): Promise<Distr
 
     const brand = (brandingRes.data as { company_name: string; currency: string }[] | null)?.[0];
 
-    return {
+    return recordSnapshot(scope, {
       products: [],
       salespersons,
       shops: [],
@@ -386,7 +416,7 @@ export async function sbFetchDatabase(scope?: SessionUser | null): Promise<Distr
       lastUpdated: fmtDate(new Date().toISOString()),
       totalOrderCount: 0,
       totalTxCount: 0,
-    };
+    });
   }
 
   if (scope.role === 'salesperson') {
@@ -420,10 +450,16 @@ export async function sbFetchDatabase(scope?: SessionUser | null): Promise<Distr
         .maybeSingle(),
     ]);
 
+    assertNoError(productsRes.error, 'Could not load products.');
+    assertNoError(shopsRes.error, 'Could not load shops.');
+    assertNoError(ordersRes.error, 'Could not load orders.');
+    assertNoError(settingsRes.error, 'Could not load settings.');
+    assertNoError(meRes.error, 'Could not verify profile.');
+
     const settingsRow = settingsRes.data as SettingsRow | null;
     const me = meRes.data as ProfileRow | null;
 
-    return {
+    return recordSnapshot(scope, {
       products: ((productsRes.data as ProductRow[] | null) || []).map(mapProduct),
       salespersons: me ? [mapProfileToSalesperson(me)] : [],
       shops: ((shopsRes.data as ShopRow[] | null) || []).map(mapShop),
@@ -439,7 +475,7 @@ export async function sbFetchDatabase(scope?: SessionUser | null): Promise<Distr
       lastUpdated: fmtDate(new Date().toISOString()),
       totalOrderCount: (ordersRes.data || []).length,
       totalTxCount: 0,
-    };
+    });
   }
 
   // Admin scope: parallel indexed queries + exact counts
@@ -479,9 +515,16 @@ export async function sbFetchDatabase(scope?: SessionUser | null): Promise<Distr
       client.from('stock_transactions').select('tx_id', { count: 'exact', head: true }),
     ]);
 
+  assertNoError(productsRes.error, 'Could not load products.');
+  assertNoError(profilesRes.error, 'Could not load team list.');
+  assertNoError(shopsRes.error, 'Could not load shops.');
+  assertNoError(ordersRes.error, 'Could not load orders.');
+  assertNoError(txRes.error, 'Could not load stock ledger.');
+  assertNoError(settingsRes.error, 'Could not load settings.');
+
   const settingsRow = settingsRes.data as SettingsRow | null;
 
-  return {
+  return recordSnapshot(scope, {
     products: ((productsRes.data as ProductRow[] | null) || []).map(mapProduct),
     salespersons: ((profilesRes.data as ProfileRow[] | null) || []).map(mapProfileToSalesperson),
     shops: ((shopsRes.data as ShopRow[] | null) || []).map(mapShop),
@@ -497,7 +540,75 @@ export async function sbFetchDatabase(scope?: SessionUser | null): Promise<Distr
     lastUpdated: fmtDate(new Date().toISOString()),
     totalOrderCount: orderCountRes.count ?? (ordersRes.data || []).length,
     totalTxCount: txCountRes.count ?? (txRes.data || []).length,
-  };
+  });
+}
+
+async function sbFetchPartial(
+  scope: SessionUser,
+  dirtyTables: Set<string>,
+  base: DistributionDatabase
+): Promise<DistributionDatabase> {
+  const client = requireClient();
+  const next: DistributionDatabase = { ...base };
+  const tasks: Promise<void>[] = [];
+
+  if (dirtyTables.has('products')) {
+    tasks.push(
+      (async () => {
+        let query = client
+          .from('products')
+          .select('id, category, name, unit, price, stock, status');
+        if (scope.role === 'salesperson') {
+          query = query.eq('status', 'Active').order('category', { ascending: true }).order('name', { ascending: true });
+        } else {
+          query = query.order('id', { ascending: true });
+        }
+        const res = await query;
+        assertNoError(res.error, 'Could not sync products.');
+        next.products = ((res.data as ProductRow[] | null) || []).map(mapProduct);
+      })()
+    );
+  }
+
+  if (dirtyTables.has('shops')) {
+    tasks.push(
+      (async () => {
+        const res = await client
+          .from('shops')
+          .select('id, name, area, phone, added_by, created_at')
+          .order('name', { ascending: true });
+        assertNoError(res.error, 'Could not sync shops.');
+        next.shops = ((res.data as ShopRow[] | null) || []).map(mapShop);
+      })()
+    );
+  }
+
+  if (dirtyTables.has('app_settings')) {
+    tasks.push(
+      (async () => {
+        const res = await client
+          .from('app_settings')
+          .select('company_name, currency, low_stock_threshold')
+          .eq('id', 1)
+          .maybeSingle();
+        assertNoError(res.error, 'Could not sync settings.');
+        const settingsRow = res.data as SettingsRow | null;
+        if (settingsRow) {
+          next.settings = {
+            ...next.settings,
+            companyName: settingsRow.company_name || 'ALMAS',
+            currency: settingsRow.currency || 'AED',
+            lowStockThreshold: Number(settingsRow.low_stock_threshold) || 15,
+          };
+        }
+      })()
+    );
+  }
+
+  await Promise.all(tasks);
+  next.revision = nextRev();
+  next.lastUpdated = fmtDate(new Date().toISOString());
+  return recordSnapshot(scope, next);
 }
 
 export function sbSubscribeSync(
@@ -510,36 +621,80 @@ export function sbSubscribeSync(
   let active = true;
   let pulling = false;
   let timer: ReturnType<typeof setTimeout> | null = null;
+  const dirtyTables = new Set<string>();
+  let needsFullPull = false;
 
-  const schedulePull = () => {
-    if (!active) return;
-    if (timer) clearTimeout(timer);
-    timer = setTimeout(async () => {
-      if (!active || pulling) return;
-      pulling = true;
-      try {
-        const fresh = await sbFetchDatabase(scope);
-        if (active) onSync(fresh);
-      } catch {
-        // Retry automatically on next event or reconnect
-      } finally {
-        pulling = false;
+  const runPull = async () => {
+    if (!active || pulling) return;
+    if (document.visibilityState === 'hidden') return;
+
+    const full =
+      needsFullPull ||
+      dirtyTables.size === 0 ||
+      dirtyTables.has('orders') ||
+      dirtyTables.has('profiles') ||
+      !lastSnapshot ||
+      lastSnapshotScopeKey !== scopeKeyOf(scope);
+
+    const tablesSnapshot = new Set(dirtyTables);
+    dirtyTables.clear();
+    needsFullPull = false;
+    pulling = true;
+
+    try {
+      const fresh = full
+        ? await sbFetchDatabase(scope)
+        : await sbFetchPartial(scope, tablesSnapshot, lastSnapshot!);
+      if (active) onSync(fresh);
+    } catch {
+      // Keep current screen intact; next change/reconnect will retry automatically
+      tablesSnapshot.forEach((t) => dirtyTables.add(t));
+      if (full) needsFullPull = true;
+    } finally {
+      pulling = false;
+      if (active && (needsFullPull || dirtyTables.size > 0) && document.visibilityState === 'visible') {
+        schedulePull(undefined, 900);
       }
-    }, 250);
+    }
+  };
+
+  const schedulePull = (table?: string, minDelayMs = 650) => {
+    if (!active) return;
+    if (table) {
+      dirtyTables.add(table);
+    } else {
+      needsFullPull = true;
+    }
+    if (document.visibilityState === 'hidden') return;
+
+    // Avoid redundant echo fetch immediately after this device just fetched its own write
+    const sinceLastDirect = Date.now() - lastDirectFetchAt;
+    const echoCooldown = table && sinceLastDirect < 1200 ? 1200 - sinceLastDirect : 0;
+    // Add small random jitter (0-350ms) so many phones don't hit Supabase at the exact same ms
+    const jitter = Math.floor(Math.random() * 350);
+    const delay = Math.max(minDelayMs, echoCooldown) + jitter;
+
+    if (timer) clearTimeout(timer);
+    timer = setTimeout(() => {
+      timer = null;
+      void runPull();
+    }, delay);
   };
 
   const channel = client
     .channel(`almas-live-${scope.role}-${scope.id}`)
-    .on('postgres_changes', { event: '*', schema: 'public', table: 'products' }, schedulePull)
-    .on('postgres_changes', { event: '*', schema: 'public', table: 'orders' }, schedulePull)
-    .on('postgres_changes', { event: '*', schema: 'public', table: 'shops' }, schedulePull)
-    .on('postgres_changes', { event: '*', schema: 'public', table: 'profiles' }, schedulePull)
-    .on('postgres_changes', { event: '*', schema: 'public', table: 'app_settings' }, schedulePull)
+    .on('postgres_changes', { event: '*', schema: 'public', table: 'products' }, () => schedulePull('products'))
+    .on('postgres_changes', { event: '*', schema: 'public', table: 'orders' }, () => schedulePull('orders'))
+    .on('postgres_changes', { event: '*', schema: 'public', table: 'shops' }, () => schedulePull('shops'))
+    .on('postgres_changes', { event: '*', schema: 'public', table: 'profiles' }, () => schedulePull('profiles'))
+    .on('postgres_changes', { event: '*', schema: 'public', table: 'app_settings' }, () => schedulePull('app_settings'))
     .subscribe();
 
-  const onOnline = () => schedulePull();
+  const onOnline = () => schedulePull(undefined, 300);
   const onVisibility = () => {
-    if (document.visibilityState === 'visible') schedulePull();
+    if (document.visibilityState === 'visible') {
+      schedulePull(undefined, 250);
+    }
   };
 
   window.addEventListener('online', onOnline);
@@ -631,7 +786,8 @@ export async function sbAdjustStock(
 
 export async function sbDeleteProduct(productId: string): Promise<DistributionDatabase> {
   const client = requireClient();
-  await client.from('products').delete().eq('id', productId);
+  const { error } = await client.from('products').delete().eq('id', productId);
+  assertNoError(error, 'Could not delete product.');
   return sbFetchDatabase({ role: 'admin', id: 'ADMIN', name: 'Administrator' });
 }
 
@@ -714,7 +870,8 @@ export async function sbSaveSalesperson(
 export async function sbDisableSalesperson(code: string): Promise<DistributionDatabase> {
   const client = requireClient();
   // Safe soft-disable preserves order history and immediately blocks login + RLS access
-  await client.from('profiles').update({ status: 'Inactive' }).eq('code', code);
+  const { error } = await client.from('profiles').update({ status: 'Inactive' }).eq('code', code);
+  assertNoError(error, 'Could not disable salesperson.');
   return sbFetchDatabase({ role: 'admin', id: 'ADMIN', name: 'Administrator' });
 }
 
@@ -777,7 +934,8 @@ export async function sbUpdateSettings(
       Number.isFinite(parsed) && parsed >= 1 ? Math.min(100000, Math.floor(parsed)) : 15;
   }
   if (Object.keys(updateBody).length > 0) {
-    await client.from('app_settings').update(updateBody).eq('id', 1);
+    const { error } = await client.from('app_settings').update(updateBody).eq('id', 1);
+    assertNoError(error, 'Could not save settings.');
   }
   return sbFetchDatabase({ role: 'admin', id: 'ADMIN', name: 'Administrator' });
 }
@@ -806,6 +964,7 @@ export async function sbSaveShop(
 
 export async function sbDeleteShop(shopId: string): Promise<DistributionDatabase> {
   const client = requireClient();
-  await client.from('shops').delete().eq('id', shopId);
+  const { error } = await client.from('shops').delete().eq('id', shopId);
+  assertNoError(error, 'Could not delete shop.');
   return sbFetchDatabase({ role: 'admin', id: 'ADMIN', name: 'Administrator' });
 }

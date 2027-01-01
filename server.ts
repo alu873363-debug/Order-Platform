@@ -35,6 +35,20 @@ interface ServerSession {
 
 const serverSessions = new Map<string, ServerSession>();
 const loginAttemptsByIp = new Map<string, { count: number; resetAt: number }>();
+const MAX_SSE_CLIENTS = 200;
+const MAX_RATE_LIMIT_ENTRIES = 2000;
+
+// Periodically evict expired sessions and stale login rate-limit entries to keep memory flat
+const cleanupTimer = setInterval(() => {
+  const now = Date.now();
+  for (const [sid, session] of serverSessions.entries()) {
+    if (session.expiresAt <= now) serverSessions.delete(sid);
+  }
+  for (const [ip, entry] of loginAttemptsByIp.entries()) {
+    if (entry.resetAt <= now) loginAttemptsByIp.delete(ip);
+  }
+}, 10 * 60 * 1000);
+cleanupTimer.unref?.();
 
 function hashSecret(plain: string): string {
   const salt = crypto.randomBytes(16).toString('hex');
@@ -94,6 +108,10 @@ function isLoginRateLimited(ip: string): boolean {
 
 function recordLoginFailure(ip: string) {
   const now = Date.now();
+  if (loginAttemptsByIp.size >= MAX_RATE_LIMIT_ENTRIES && !loginAttemptsByIp.has(ip)) {
+    const oldestKey = loginAttemptsByIp.keys().next().value;
+    if (oldestKey) loginAttemptsByIp.delete(oldestKey);
+  }
   const entry = loginAttemptsByIp.get(ip);
   if (!entry || entry.resetAt <= now) {
     loginAttemptsByIp.set(ip, { count: 1, resetAt: now + LOGIN_WINDOW_MS });
@@ -311,7 +329,7 @@ function saveDb(next: DistributionDatabase): DistributionDatabase {
   writeQueue = writeQueue
     .then(async () => {
       await fs.promises.mkdir(DATA_DIR, { recursive: true });
-      const tmpFile = `${DB_FILE}.tmp`;
+      const tmpFile = `${DB_FILE}.${process.pid}.tmp`;
       await fs.promises.writeFile(tmpFile, serialized, 'utf8');
       await fs.promises.rename(tmpFile, DB_FILE);
     })
@@ -346,6 +364,10 @@ async function startServer() {
 
   // SSE Live Sync Stream
   app.get('/api/stream', (req, res) => {
+    if (sseClients.size >= MAX_SSE_CLIENTS) {
+      res.status(503).json({ success: false, message: 'Server busy. Please retry shortly.' });
+      return;
+    }
     res.setHeader('Content-Type', 'text/event-stream');
     res.setHeader('Cache-Control', 'no-cache, no-transform');
     res.setHeader('Connection', 'keep-alive');
@@ -1300,7 +1322,7 @@ async function startServer() {
   if (process.env.NODE_ENV !== 'production') {
     const { createServer: createViteServer } = await import('vite');
     const vite = await createViteServer({
-      server: { middlewareMode: true },
+      server: { middlewareMode: true, hmr: false },
       appType: 'spa',
     });
     app.use(vite.middlewares);
@@ -1312,8 +1334,41 @@ async function startServer() {
     });
   }
 
-  app.listen(PORT, '0.0.0.0', () => {
+  // Final Express error guard — never leak internal stack traces
+  app.use((err: unknown, _req: Request, res: Response, _next: NextFunction) => {
+    console.error('Unhandled request error:', err instanceof Error ? err.message : 'Unknown error');
+    if (res.headersSent) return;
+    res.status(500).json({ success: false, message: 'Something went wrong. Please try again.' });
+  });
+
+  const server = app.listen(PORT, '0.0.0.0', () => {
     console.log(`Distribution Stock Server listening on http://0.0.0.0:${PORT}`);
+  });
+
+  const shutdown = (signal: string) => {
+    console.log(`Received ${signal}. Flushing pending writes and shutting down...`);
+    clearInterval(cleanupTimer);
+    for (const clientRes of sseClients) {
+      try {
+        clientRes.end();
+      } catch {
+        // Ignore already-closed connections
+      }
+    }
+    sseClients.clear();
+    server.close(() => {
+      void writeQueue.finally(() => process.exit(0));
+    });
+    setTimeout(() => process.exit(0), 5000).unref?.();
+  };
+
+  process.on('SIGTERM', () => shutdown('SIGTERM'));
+  process.on('SIGINT', () => shutdown('SIGINT'));
+  process.on('unhandledRejection', (reason) => {
+    console.error('Unhandled promise rejection:', reason instanceof Error ? reason.message : 'Unknown');
+  });
+  process.on('uncaughtException', (err) => {
+    console.error('Uncaught exception:', err.message);
   });
 }
 

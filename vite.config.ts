@@ -60,6 +60,7 @@ export default defineConfig({
           '**/Index.html',
           '**/Code.gs',
           '**/Distribution_Google_Sheet_Ready.xlsx',
+          '**/assets/aistudio/**',
         ],
         navigateFallback: '/index.html',
         navigateFallbackDenylist: [
@@ -111,5 +112,6 @@ export default defineConfig({
   server: {
     port: 3000,
     host: '0.0.0.0',
+    hmr: false,
   },
 });
